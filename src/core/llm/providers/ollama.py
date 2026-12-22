@@ -5,26 +5,29 @@ This module provides the OllamaProvider class for interacting with local
 Ollama servers with full thinking model detection and handling.
 """
 
-from typing import Optional, Callable
-import asyncio
 import json
+import logging
 import re
+from typing import Callable, Optional
+
 import httpx
 
-from ..base import LLMProvider, LLMResponse
-from ..exceptions import ContextOverflowError, RepetitionLoopError
+from ..base import (
+    LLMProvider, LLMRequest, LLMResponse, is_output_limit_finish, provider_error_from_response,
+)
+from ..exceptions import ProviderError, RateLimitError, RepetitionLoopError
+from ..policy import RetryPolicy
+from ..rate_limit_handler import compute_wait_time, wait_for_request_slot
 from ..thinking.cache import get_thinking_cache
 from ..thinking.detection import detect_repetition_loop
 from ..thinking.behavior import ThinkingBehavior, _model_matches_pattern
+from ..upstream_detail import describe_exception
 from ..utils.context_detection import ContextDetector
-from ..utils.logging import LLMLogger
 
 from src.config import (
     API_ENDPOINT,
     DEFAULT_MODEL,
-    REQUEST_TIMEOUT,
     OLLAMA_NUM_CTX,
-    MAX_TRANSLATION_ATTEMPTS,
     UNCONTROLLABLE_THINKING_MODELS,
     CONTROLLABLE_THINKING_MODELS,
     REPETITION_MIN_COUNT_STREAMING
@@ -34,20 +37,26 @@ from src.config import (
 class OllamaProvider(LLMProvider):
     """Ollama API provider - uses /api/chat for proper think parameter support"""
 
+    DISPLAY_NAME = "Ollama"
+    ENDPOINT_FROM_REQUEST = True
+    STATUS_HINTS = {404: "model not found, check `ollama list`"}
+
+    def _status_hint(self, status_code: Optional[int]) -> str:
+        return self.STATUS_HINTS.get(status_code or 0) or super()._status_hint(status_code)
+
     def __init__(self, api_endpoint: str = API_ENDPOINT, model: str = DEFAULT_MODEL,
-                 context_window: int = OLLAMA_NUM_CTX, log_callback: Optional[Callable] = None):
-        super().__init__(model)
+                 context_window: int = OLLAMA_NUM_CTX, log_callback: Optional[Callable] = None,
+                 *, retry_policy: Optional[RetryPolicy] = None,
+                 temperature: Optional[float] = None):
+        super().__init__(model, provider_name="ollama", retry_policy=retry_policy,
+                         temperature=temperature, log_callback=log_callback)
         # Convert /api/generate endpoint to /api/chat for proper think support
         self.api_endpoint = api_endpoint.replace('/api/generate', '/api/chat')
         self.context_window = context_window
-        self.log_callback = log_callback
-        # Override base logger with log_callback support
-        self._llm_logger = LLMLogger("Ollama", log_callback=log_callback)
+        self._context_detector = ContextDetector()
         # Will be detected on first request via _detect_thinking_behavior()
         self._thinking_behavior: Optional[ThinkingBehavior] = None
         self._supports_think_param: bool = True
-        # Context size detection
-        self._context_detector = ContextDetector()
         # Quick check against known model lists (fallback if detection fails)
         self._known_uncontrollable = any(_model_matches_pattern(model, tm) for tm in UNCONTROLLABLE_THINKING_MODELS)
         self._known_controllable = any(_model_matches_pattern(model, tm) for tm in CONTROLLABLE_THINKING_MODELS)
@@ -89,6 +98,8 @@ class OllamaProvider(LLMProvider):
             payload["think"] = think_param
 
         client = await self._get_client()
+        # A real request to the provider: paced like the ones generate() sends.
+        await wait_for_request_slot(self.provider_name)
         response = await client.post(self.api_endpoint, json=payload, timeout=60)
         response.raise_for_status()
         data = response.json()
@@ -188,7 +199,7 @@ class OllamaProvider(LLMProvider):
         except Exception as e:
             # If detection fails, use known lists or default to standard
             if self.log_callback:
-                self.log_callback("warning", f"[MODEL DETECTION] Failed for {self.model}: {e}")
+                self.log_callback("warning", f"[MODEL DETECTION] Failed for {self.model}: {describe_exception(e)}")
 
             if self._known_uncontrollable:
                 return ThinkingBehavior.UNCONTROLLABLE
@@ -197,391 +208,253 @@ class OllamaProvider(LLMProvider):
             return ThinkingBehavior.STANDARD
 
     def _show_thinking_warning(self):
-        """Display warning for uncontrollable thinking models."""
-        self._llm_logger.error(f"{'='*70}")
-        self._llm_logger.error(f"[WARNING] UNCONTROLLABLE THINKING MODEL: {self.model}")
-        self._llm_logger.error(f"{'='*70}")
-        self._llm_logger.warning("This model produces <think\> blocks that CANNOT be disabled.")
-        self._llm_logger.warning("Consequences:")
-        self._llm_logger.warning("  - SLOWER translations (model thinks before answering)")
-        self._llm_logger.warning("  - MORE tokens consumed (reasoning uses context window)")
-        self._llm_logger.warning("  - LESS consistent results for translation tasks")
-
-        # Suggest alternatives based on model
+        """Log a warning for uncontrollable thinking models."""
+        lines = [
+            f"[WARNING] UNCONTROLLABLE THINKING MODEL: {self.model}",
+            "This model produces <think> blocks that CANNOT be disabled:",
+            "  - SLOWER translations (model thinks before answering)",
+            "  - MORE tokens consumed (reasoning uses context window)",
+            "  - LESS consistent results for translation tasks",
+        ]
         model_lower = self.model.lower()
         if "qwen3" in model_lower and "instruct" not in model_lower:
             size_match = re.search(r':(\d+b)', model_lower)
             size = size_match.group(1) if size_match else ""
             if size:
-                self._llm_logger.info(f"RECOMMENDATION: Use 'qwen3:{size}-instruct' instead")
-                self._llm_logger.info("  → Instruct models give direct answers without thinking")
-                self._llm_logger.info("  → Same quality, faster speed, less token usage")
+                lines.append(f"RECOMMENDATION: use 'qwen3:{size}-instruct' instead "
+                             f"(direct answers, same quality, faster, fewer tokens)")
             else:
-                self._llm_logger.info("RECOMMENDATION: Use a Qwen3 instruct variant")
-                self._llm_logger.info("  → Example: qwen3:14b-instruct, qwen3:30b-instruct")
+                lines.append("RECOMMENDATION: use a Qwen3 instruct variant "
+                             "(e.g. qwen3:14b-instruct, qwen3:30b-instruct)")
         elif "phi4-reasoning" in model_lower:
-            self._llm_logger.info("RECOMMENDATION: Use 'phi4:latest' instead")
-            self._llm_logger.info("  → Standard Phi4 doesn't use reasoning mode")
+            lines.append("RECOMMENDATION: use 'phi4:latest' (no reasoning mode)")
         elif "deepseek" in model_lower or "qwq" in model_lower:
-            self._llm_logger.info("RECOMMENDATION: Use a non-reasoning model")
-            self._llm_logger.info("  → Reasoning models are for complex problems, not translation")
+            lines.append("RECOMMENDATION: use a non-reasoning model for translation")
+        lines.append("[INFO] Using think=true to cleanly separate thinking from content")
+        self._log("thinking_model_warning", "\n".join(lines))
 
-        self._llm_logger.error(f"{'='*70}")
-        self._llm_logger.info("[INFO] Using think=true to cleanly separate thinking from content")
+    async def _ensure_thinking_behavior(self) -> None:
+        """Classify the model's thinking behavior once (cache, lists or tests)."""
+        if self._thinking_behavior is not None:
+            return
+        self._thinking_behavior = await self._detect_thinking_behavior()
+        if self._thinking_behavior == ThinkingBehavior.UNCONTROLLABLE:
+            self._show_thinking_warning()
+        elif self._thinking_behavior == ThinkingBehavior.CONTROLLABLE:
+            self._logger.info(f"[MODEL] {self.model}: controllable thinking model - using think=false")
+        else:
+            self._logger.info(f"[MODEL] {self.model}: standard model (no thinking)")
 
-    async def generate(self, prompt: str, timeout: int = REQUEST_TIMEOUT,
-                      system_prompt: Optional[str] = None) -> Optional[LLMResponse]:
-        """
-        Generate text using Ollama Chat API with streaming for real-time token monitoring.
+    async def detect_thinking_model(self) -> Optional[bool]:
+        await self._ensure_thinking_behavior()
+        return self.get_is_thinking_model()
 
-        Uses streaming to detect context overflow in real-time (Ollama doesn't return
-        errors when context is exceeded - it just keeps generating garbage).
+    async def _before_request(self, model: str) -> None:
+        await self._ensure_thinking_behavior()
 
-        Args:
-            prompt: The user prompt (content to translate)
-            timeout: Request timeout in seconds
-            system_prompt: Optional system prompt (role/instructions)
+    def _on_keyless_rate_limit(self, error: ProviderError, request: LLMRequest) -> None:
+        # Ollama Cloud enforces a monthly quota, so retrying cannot clear a
+        # 429. Raise immediately so the pipeline pauses and checkpoints
+        # (issue #279). Without a server hint, leave retry_after unset: the
+        # header-less fallback (a few seconds) would hammer an exhausted
+        # quota, while None lets the caller use its own auto-resume delay.
+        headers = error.headers
+        hinted = any(
+            header in headers
+            for header in ("Retry-After", "retry-after", "X-RateLimit-Reset", "x-ratelimit-reset")
+        )
+        retry_after = compute_wait_time(headers, 0) if hinted else None
+        detail = self._error_detail(error)
+        self._log("llm_rate_limit",
+                  f"⚠️ Rate limit reached (HTTP 429) for {request.model}: {detail}. "
+                  f"Translation is being paused - a checkpoint is saved so you can resume later")
+        raise RateLimitError(detail, retry_after=retry_after, provider="ollama")
 
-        Returns:
-            LLMResponse with content and token usage info, or None if failed
-        """
-        # Detect thinking behavior on first request
-        if self._thinking_behavior is None:
-            self._thinking_behavior = await self._detect_thinking_behavior()
-
-            # Show warning only for uncontrollable thinking models
-            if self._thinking_behavior == ThinkingBehavior.UNCONTROLLABLE and self.log_callback:
-                self._show_thinking_warning()
-            elif self._thinking_behavior == ThinkingBehavior.CONTROLLABLE:
-                self._llm_logger.info(f"[MODEL] {self.model}: Controllable thinking model - using think=false")
-            elif self._thinking_behavior == ThinkingBehavior.STANDARD:
-                self._llm_logger.info(f"[MODEL] {self.model}: Standard model (no thinking)")
-
-        # Build messages array for chat API
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        # Determine think parameter based on behavior:
-        # - UNCONTROLLABLE: use think=true to cleanly separate thinking into dedicated field
-        # - CONTROLLABLE: use think=false to disable thinking
-        # - STANDARD: don't include think param (model doesn't support it)
+    def _build_payload(self, request: LLMRequest, context_window: int) -> dict:
+        # Think parameter by behavior:
+        # - UNCONTROLLABLE: think=true to cleanly separate thinking into its field
+        # - CONTROLLABLE / STANDARD: think=false
+        # Only sent when the model supports the parameter at all.
+        #
+        # No temperature is sent: local models keep the sampling parameters of
+        # their Modelfile. Thinking models ship tuned values there, and their
+        # model cards warn that low temperatures cause endless repetition.
         payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,  # Enable streaming for real-time token monitoring
+            "model": request.model,
+            "messages": request.messages(),
+            "stream": True,  # Streaming for real-time token monitoring
             "options": {
-                "num_ctx": self.context_window,
+                "num_ctx": context_window,
                 "truncate": False
             },
         }
-
-        # Only add think param if model supports it
         if self._supports_think_param:
-            if self._thinking_behavior == ThinkingBehavior.UNCONTROLLABLE:
-                # For uncontrollable models, use think=true to get clean separation
-                payload["think"] = True
-            else:
-                # For controllable and standard models, use think=false
-                payload["think"] = False
+            payload["think"] = self._thinking_behavior == ThinkingBehavior.UNCONTROLLABLE
+        return payload
 
+    async def _send(self, request: LLMRequest) -> LLMResponse:
+        """
+        One Ollama chat request, streamed for real-time token monitoring.
+
+        Streaming lets us catch a context overflow while it happens (Ollama
+        does not error when the window is exceeded - it keeps generating
+        garbage) and abort a repetition loop early.
+        """
+        context_window = request.context_window or self.context_window
+        payload = self._build_payload(request, context_window)
         client = await self._get_client()
-        for attempt in range(MAX_TRANSLATION_ATTEMPTS):
+
+        content_chunks = []
+        thinking_chunks = []
+        prompt_tokens = 0
+        completion_tokens = 0
+        abort_reason = None
+        done_reason = None
+
+        # Safe limit for completion tokens, refined once the prompt size is known.
+        max_completion_tokens = int(context_window * 0.85)
+
+        async with client.stream("POST", self.api_endpoint, json=payload,
+                                 timeout=request.timeout) as response:
+            if response.is_error:
+                # The body of a streamed response is not fetched yet: read it
+                # while the stream is open so Ollama's error message (num_ctx
+                # overflow, unknown model, ...) survives into the classification.
+                await response.aread()
+                raise provider_error_from_response(response)
+
             try:
-                # Use streaming to monitor tokens in real-time
-                content_chunks = []
-                thinking_chunks = []
-                prompt_tokens = 0
-                completion_tokens = 0
-                exceeded_context = False
-
-                # Calculate safe limit for completion tokens
-                # Reserve space for prompt (we'll get actual count from first chunk)
-                # Use 90% of remaining context as safety margin
-                max_completion_tokens = int(self.context_window * 0.85)
-
-                async with client.stream("POST", self.api_endpoint, json=payload, timeout=timeout) as response:
-                    response.raise_for_status()
-
+                async for line in response.aiter_lines():
+                    if not line.strip():
+                        continue
                     try:
-                        async for line in response.aiter_lines():
-                            if not line.strip():
-                                continue
+                        chunk_data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
 
-                            try:
-                                chunk_data = json.loads(line)
-                            except json.JSONDecodeError:
-                                continue
+                    # Prompt tokens arrive once, in the first chunk.
+                    if chunk_data.get("prompt_eval_count"):
+                        prompt_tokens = chunk_data["prompt_eval_count"]
+                        max_completion_tokens = int((context_window - prompt_tokens) * 0.90)
 
-                            # Get prompt tokens from first chunk (Ollama sends this once)
-                            if chunk_data.get("prompt_eval_count"):
-                                prompt_tokens = chunk_data["prompt_eval_count"]
-                                # Recalculate max completion tokens based on actual prompt size
-                                max_completion_tokens = int((self.context_window - prompt_tokens) * 0.90)
+                    message = chunk_data.get("message", {})
+                    if message.get("content"):
+                        content_chunks.append(message["content"])
+                    if message.get("thinking"):
+                        thinking_chunks.append(message["thinking"])
 
-                            # Accumulate content
-                            message = chunk_data.get("message", {})
-                            if message.get("content"):
-                                content_chunks.append(message["content"])
-                            if message.get("thinking"):
-                                thinking_chunks.append(message["thinking"])
+                    if chunk_data.get("eval_count"):
+                        completion_tokens = chunk_data["eval_count"]
 
-                            # Update completion token count
-                            if chunk_data.get("eval_count"):
-                                completion_tokens = chunk_data["eval_count"]
+                    # Context overflow during streaming (~3 chars per token).
+                    current_content = "".join(content_chunks)
+                    current_thinking = "".join(thinking_chunks)
+                    estimated_tokens = (len(current_content) + len(current_thinking)) // 3
+                    if estimated_tokens > max_completion_tokens:
+                        abort_reason = (f"estimated {estimated_tokens} tokens exceeds the safe "
+                                        f"limit {max_completion_tokens} (context: {context_window})")
+                        break
 
-                            # Check for context overflow during streaming
-                            # This catches the case where Ollama keeps generating past the limit
-                            current_completion_len = len("".join(content_chunks)) + len("".join(thinking_chunks))
+                    # Repetition checks every ~500 chars, with the streaming
+                    # thresholds (slightly more sensitive for early detection).
+                    if len(current_content) > 500 and len(current_content) % 500 < 50:
+                        if detect_repetition_loop(
+                            current_content,
+                            min_repetitions=REPETITION_MIN_COUNT_STREAMING,
+                            is_thinking_content=False
+                        ):
+                            abort_reason = "repetition loop detected in content"
+                            break
 
-                            # Heuristic: ~4 chars per token on average
-                            estimated_tokens = current_completion_len // 3
+                    # Thinking content gets more lenient detection.
+                    if len(current_thinking) > 800 and len(current_thinking) % 500 < 50:
+                        if detect_repetition_loop(
+                            current_thinking,
+                            min_repetitions=REPETITION_MIN_COUNT_STREAMING,
+                            is_thinking_content=True
+                        ):
+                            abort_reason = "repetition loop detected in thinking"
+                            break
 
-                            if estimated_tokens > max_completion_tokens:
-                                exceeded_context = True
-                                self._llm_logger.error(
-                                    f"[STREAM ABORT] Estimated {estimated_tokens} tokens exceeds "
-                                    f"safe limit {max_completion_tokens} (context: {self.context_window})")
-                                break
+                    if chunk_data.get("done"):
+                        prompt_tokens = chunk_data.get("prompt_eval_count", prompt_tokens)
+                        completion_tokens = chunk_data.get("eval_count", completion_tokens)
+                        done_reason = chunk_data.get("done_reason")
+                        break
+            finally:
+                # Close the stream so no "Task was destroyed but it is pending".
+                await response.aclose()
 
-                            # Also check for repetition in real-time during streaming
-                            current_content = "".join(content_chunks)
-                            current_thinking = "".join(thinking_chunks)
+        if abort_reason:
+            self._log("stream_abort", f"[STREAM ABORT] {abort_reason}")
+            # Caller retries with a larger context.
+            raise RepetitionLoopError(
+                f"Context overflow detected during streaming ({abort_reason}). "
+                f"Context window ({context_window}) is too small. "
+                f"Prompt used ~{prompt_tokens} tokens, leaving insufficient space for response."
+            )
 
-                            # Only check periodically (every ~500 chars) to avoid overhead
-                            # Use streaming thresholds (slightly more sensitive for early detection)
-                            if len(current_content) > 500 and len(current_content) % 500 < 50:
-                                if detect_repetition_loop(
-                                    current_content,
-                                    min_repetitions=REPETITION_MIN_COUNT_STREAMING,
-                                    is_thinking_content=False
-                                ):
-                                    exceeded_context = True
-                                    self._llm_logger.error("[STREAM ABORT] Repetition loop detected in content")
-                                    break
+        content = "".join(content_chunks)
+        thinking = "".join(thinking_chunks)
 
-                            # For thinking content, use more lenient detection
-                            if len(current_thinking) > 800 and len(current_thinking) % 500 < 50:
-                                if detect_repetition_loop(
-                                    current_thinking,
-                                    min_repetitions=REPETITION_MIN_COUNT_STREAMING,
-                                    is_thinking_content=True
-                                ):
-                                    exceeded_context = True
-                                    self._llm_logger.error("[STREAM ABORT] Repetition loop detected in thinking")
-                                    break
+        # Ollama's eval_count may or may not include thinking tokens depending
+        # on the version: estimate (~3 chars per token) and keep the larger
+        # value, since underestimating causes premature context reduction.
+        thinking_tokens_estimate = len(thinking) // 3 if thinking else 0
+        content_tokens_estimate = len(content) // 3 if content else 0
+        total_completion_estimate = thinking_tokens_estimate + content_tokens_estimate
+        effective_completion_tokens = max(completion_tokens, total_completion_estimate)
 
-                            # Check if stream is done
-                            if chunk_data.get("done"):
-                                # Get final token counts
-                                prompt_tokens = chunk_data.get("prompt_eval_count", prompt_tokens)
-                                completion_tokens = chunk_data.get("eval_count", completion_tokens)
-                                break
-                    finally:
-                        # Ensure the stream is properly closed and all data is consumed
-                        # This prevents "Task was destroyed but it is pending" errors
-                        await response.aclose()
+        if thinking and effective_completion_tokens > completion_tokens * 1.2:
+            self._log("token_usage_warning",
+                      f"⚠️ Thinking tokens likely not in eval_count: reported={completion_tokens}, "
+                      f"estimated={total_completion_estimate} (thinking~{thinking_tokens_estimate}, "
+                      f"content~{content_tokens_estimate})", level=logging.DEBUG)
 
-                # If we exceeded context, raise error for retry with larger context
-                if exceeded_context:
-                    raise RepetitionLoopError(
-                        f"Context overflow detected during streaming. "
-                        f"Context window ({self.context_window}) is too small. "
-                        f"Prompt used ~{prompt_tokens} tokens, leaving insufficient space for response."
-                    )
+        context_used = prompt_tokens + effective_completion_tokens
+        was_truncated = context_used >= context_window * 0.95
 
-                # Combine chunks
-                content = "".join(content_chunks)
-                thinking = "".join(thinking_chunks)
+        if self.log_callback:
+            status = "⚠️ NEAR LIMIT" if was_truncated else "✓"
+            thinking_info = f" (incl. ~{thinking_tokens_estimate} thinking)" if thinking else ""
+            self.log_callback("token_usage",
+                f"Tokens: prompt={prompt_tokens}, response={effective_completion_tokens}{thinking_info}, "
+                f"total={context_used}/{context_window} {status}")
 
-                # Estimate thinking tokens if present
-                # Ollama's eval_count may or may not include thinking tokens depending on version
-                # We estimate thinking tokens (~3.5 chars per token for English text) and use
-                # the MAX of reported completion_tokens or our estimate to be safe
-                thinking_tokens_estimate = len(thinking) // 3 if thinking else 0
-                content_tokens_estimate = len(content) // 3 if content else 0
-                total_completion_estimate = thinking_tokens_estimate + content_tokens_estimate
+        if thinking:
+            self._logger.debug(f"[THINKING FIELD] {request.model} produced thinking "
+                               f"({len(thinking)} chars):\n{thinking}")
+        if "<think>" in content.lower():
+            think_match = re.search(r'<think>(.*?)</think>', content, re.DOTALL | re.IGNORECASE)
+            if think_match:
+                self._logger.debug(f"[THINK BLOCK IN CONTENT] {request.model} embedded thinking "
+                                   f"({len(think_match.group(1))} chars):\n{think_match.group(1)}")
 
-                # Use the higher value to avoid underestimating (which causes premature context reduction)
-                effective_completion_tokens = max(completion_tokens, total_completion_estimate)
+        # Final repetition check on the complete response.
+        loop_detected_in = None
+        if thinking and detect_repetition_loop(thinking, is_thinking_content=True):
+            loop_detected_in = "thinking"
+        elif content and detect_repetition_loop(content, is_thinking_content=False):
+            loop_detected_in = "content"
+        if loop_detected_in:
+            error_msg = (
+                f"Repetition loop detected in {loop_detected_in}! "
+                f"This usually means the context window ({context_window}) is too small for "
+                f"thinking models. Try increasing OLLAMA_NUM_CTX or reducing chunk size."
+            )
+            self._log("repetition_loop", f"[REPETITION LOOP DETECTED] {error_msg}")
+            raise RepetitionLoopError(error_msg)
 
-                # If there's a significant difference, the reported count likely excludes thinking
-                if thinking and effective_completion_tokens > completion_tokens * 1.2:
-                    if self.log_callback:
-                        self.log_callback("token_usage_warning",
-                            f"⚠️ Thinking tokens likely not in eval_count: reported={completion_tokens}, "
-                            f"estimated={total_completion_estimate} (thinking~{thinking_tokens_estimate}, content~{content_tokens_estimate})")
-
-                context_used = prompt_tokens + effective_completion_tokens
-
-                # Detect if context was nearly exhausted
-                truncation_threshold = self.context_window * 0.95
-                was_truncated = context_used >= truncation_threshold
-
-                # Log token usage
-                if self.log_callback:
-                    status = "⚠️ NEAR LIMIT" if was_truncated else "✓"
-                    thinking_info = f" (incl. ~{thinking_tokens_estimate} thinking)" if thinking else ""
-                    self.log_callback("token_usage",
-                        f"Tokens: prompt={prompt_tokens}, response={effective_completion_tokens}{thinking_info}, "
-                        f"total={context_used}/{self.context_window} {status}")
-
-                # Log thinking content if present
-                if thinking:
-                    self._llm_logger.info(f"{'='*80}")
-                    self._llm_logger.info(f"[THINKING FIELD] Model produced thinking ({len(thinking)} chars):")
-                    self._llm_logger.info(f"{thinking}")
-                    self._llm_logger.info(f"{'='*80}")
-
-                # Check for think blocks in content
-                if "<think>" in content.lower():
-                    think_match = re.search(r'<think>(.*?)</think>', content, re.DOTALL | re.IGNORECASE)
-                    if think_match:
-                        think_content = think_match.group(1)
-                        self._llm_logger.info(f"{'='*80}")
-                        self._llm_logger.info(f"[THINK BLOCK IN CONTENT] Model embedded thinking ({len(think_content)} chars):")
-                        self._llm_logger.info(f"{think_content}")
-                        self._llm_logger.info(f"{'='*80}")
-
-                # Final repetition loop check on complete response
-                # Use appropriate thresholds for thinking vs content
-                loop_detected_in = None
-                if thinking and detect_repetition_loop(thinking, is_thinking_content=True):
-                    loop_detected_in = "thinking"
-                elif content and detect_repetition_loop(content, is_thinking_content=False):
-                    loop_detected_in = "content"
-
-                if loop_detected_in:
-                    error_msg = (
-                        f"Repetition loop detected in {loop_detected_in}! "
-                        f"This usually means the context window ({self.context_window}) is too small for thinking models. "
-                        f"Try increasing OLLAMA_NUM_CTX or reducing chunk size."
-                    )
-                    self._llm_logger.error(f"{'='*80}")
-                    self._llm_logger.error(f"[REPETITION LOOP DETECTED] {error_msg}")
-                    self._llm_logger.error(f"{'='*80}")
-                    raise RepetitionLoopError(error_msg)
-
-                return LLMResponse(
-                    content=content,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=effective_completion_tokens,  # Use effective count (includes thinking estimate)
-                    context_used=context_used,
-                    context_limit=self.context_window,
-                    was_truncated=was_truncated
-                )
-
-            except httpx.TimeoutException as e:
-                self._llm_logger.warning(
-                    f"LLM request timeout (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS})\n"
-                    f"   Model: {self.model}\n"
-                    f"   Possible causes:\n"
-                    f"   - Model crashed or became unresponsive\n"
-                    f"   - Server overloaded or out of memory\n"
-                    f"   - Network connectivity issues")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    self._llm_logger.retry_hint()
-                    await asyncio.sleep(2)
-                    continue
-
-                # All retry attempts exhausted
-                self._llm_logger.error(
-                    f"All {MAX_TRANSLATION_ATTEMPTS} retry attempts exhausted\n"
-                    f"   Translation failed - unable to reach LLM server\n"
-                    f"   Recommendations:\n"
-                    f"   1. Check if Ollama/llama.cpp server is running\n"
-                    f"   2. Verify model is loaded: ollama list\n"
-                    f"   3. Check server logs for crashes\n"
-                    f"   4. Try reducing context size or chunk size")
-
-                return None
-            except httpx.HTTPStatusError as e:
-                error_message = str(e)
-                if e.response:
-                    try:
-                        error_data = e.response.json()
-                        error_message = error_data.get("error", str(e))
-                    except Exception as e:
-                        import logging
-                        logging.getLogger(__name__).debug(f"Suppressed error: {e}")
-
-                # Handle context overflow errors
-                if any(keyword in error_message.lower()
-                       for keyword in ["context", "truncate", "length", "too long"]):
-                    self._llm_logger.error(
-                        f"Context size exceeded!\n"
-                        f"   Prompt is too large for model's context window\n"
-                        f"   Current context window: {self.context_window} tokens\n"
-                        f"   Error: {error_message}\n"
-                        f"   Solutions:\n"
-                        f"   1. Reduce max_tokens_per_chunk (current chunk may be too large)\n"
-                        f"   2. Increase OLLAMA_NUM_CTX in .env file\n"
-                        f"   3. Use a model with larger context window")
-                    raise ContextOverflowError(error_message)
-
-                # Handle other HTTP errors
-                self._llm_logger.warning(
-                    f"HTTP error from LLM server (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS})\n"
-                    f"   Status: {e.response.status_code if e.response else 'unknown'}\n"
-                    f"   Error: {error_message}\n"
-                    f"   Model: {self.model}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    self._llm_logger.retry_hint()
-                    await asyncio.sleep(2)
-                    continue
-
-                # All retries exhausted
-                self._llm_logger.error(
-                    f"All {MAX_TRANSLATION_ATTEMPTS} retry attempts exhausted\n"
-                    f"   HTTP error persists - translation failed")
-
-                return None
-            except (RepetitionLoopError, ContextOverflowError):
-                # These errors should propagate up for handling by translator
-                raise
-            except json.JSONDecodeError as e:
-                self._llm_logger.warning(
-                    f"Invalid JSON response from LLM (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS})\n"
-                    f"   Model: {self.model}\n"
-                    f"   Error: {str(e)}\n"
-                    f"   This may indicate:\n"
-                    f"   - Server returned malformed response\n"
-                    f"   - Model output corrupted\n"
-                    f"   - API endpoint incompatibility")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    self._llm_logger.retry_hint()
-                    await asyncio.sleep(2)
-                    continue
-
-                self._llm_logger.error(
-                    f"All {MAX_TRANSLATION_ATTEMPTS} retry attempts exhausted\n"
-                    f"   Unable to parse LLM response - translation failed")
-
-                return None
-            except Exception as e:
-                self._llm_logger.warning(
-                    f"Unexpected error during LLM request (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS})\n"
-                    f"   Model: {self.model}\n"
-                    f"   Error type: {type(e).__name__}\n"
-                    f"   Error: {str(e)}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    self._llm_logger.retry_hint()
-                    await asyncio.sleep(2)
-                    continue
-
-                self._llm_logger.error(
-                    f"All {MAX_TRANSLATION_ATTEMPTS} retry attempts exhausted\n"
-                    f"   Unexpected error persists - translation failed\n"
-                    f"   Please report this issue with the error details above")
-
-                return None
-
-        return None
+        return LLMResponse(
+            content=content,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=effective_completion_tokens,  # Includes the thinking estimate
+            context_used=context_used,
+            context_limit=context_window,
+            was_truncated=was_truncated,
+            finish_reason=done_reason,
+            output_truncated=is_output_limit_finish(done_reason)
+        )
 
     async def get_model_context_size(self) -> int:
         """
@@ -603,7 +476,7 @@ class OllamaProvider(LLMProvider):
         except Exception as e:
             if self.log_callback:
                 self.log_callback("warning",
-                    f"Failed to query model context size: {e}. Using configured value.")
+                    f"Failed to query model context size: {describe_exception(e)}. Using configured value.")
             return self.context_window
 
 

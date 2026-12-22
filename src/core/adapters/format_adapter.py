@@ -7,7 +7,7 @@ format-specific translation logic while maintaining a unified API.
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from .translation_unit import TranslationUnit
 
@@ -66,6 +66,90 @@ class FormatAdapter(ABC):
             Ordered list of translation units to be processed
         """
         pass
+
+    def validate_unit_translation(
+        self,
+        unit_id: str,
+        translated_content: str
+    ) -> Optional[str]:
+        """
+        Validate a translated unit before it is saved.
+
+        Called by the orchestrator on every non-empty LLM result. Adapters
+        with structural requirements (e.g. SRT [N] index markers) override
+        this to detect responses that parse incompletely.
+
+        Args:
+            unit_id: Identifier of the translated unit
+            translated_content: The translated text returned by the LLM
+
+        Returns:
+            None when the content is valid. Otherwise a short feedback
+            message describing the problem; the orchestrator appends it to
+            the prompt of the retry attempt.
+        """
+        return None
+
+    def get_format_instructions(self) -> str:
+        """
+        Format-specific instructions sent with every translation request.
+
+        Adapters whose content needs rules the generic prompt does not
+        cover (e.g. chess notation in PGN comments) override this so the
+        model gets them on the first attempt, not only after a failed
+        validation. They are appended after the user's custom instructions.
+
+        Returns:
+            Instruction text, or an empty string when none are needed
+        """
+        return ""
+
+    @property
+    def placeholder_format(self) -> Optional[Tuple[str, str]]:
+        """``(prefix, suffix)`` of the placeholders the units carry, or None.
+
+        Adapters that replace protected spans with ``[idN]`` placeholders
+        (e.g. Markdown inline code and URLs) return the format, and their
+        requests then use the existing placeholder prompt mode.
+        """
+        return None
+
+    def get_validation_retry_instructions(self, feedback: str) -> str:
+        """
+        Build the instruction appended to the prompt when a unit is retried
+        after failing validate_unit_translation().
+
+        Args:
+            feedback: The message returned by validate_unit_translation()
+
+        Returns:
+            Instruction text telling the model what to fix
+        """
+        return (
+            f"CRITICAL: Your previous response was incomplete ({feedback}). "
+            f"Translate the ENTIRE text, from its first sentence to its last. "
+            f"Do NOT skip, summarize or shorten any part of it."
+        )
+
+    def get_rejection_retry_instructions(self, feedback: str) -> str:
+        """
+        Build the instruction appended to the prompt when a unit is retried
+        because its answer was rejected (a refusal, a cut-off or runaway
+        answer, or the source text copied back).
+
+        Args:
+            feedback: Why the previous answer was rejected
+
+        Returns:
+            Instruction text telling the model what to do instead
+        """
+        return (
+            f"CRITICAL: Your previous response was rejected ({feedback}). "
+            f"Translate the ENTIRE text into the target language, from its first "
+            f"sentence to its last. Do NOT copy the source text unchanged, do NOT "
+            f"refuse, comment or explain, and do NOT shorten any part of it. If "
+            f"the input has [N] markers, keep each of them exactly once, in order."
+        )
 
     @abstractmethod
     async def save_unit_translation(

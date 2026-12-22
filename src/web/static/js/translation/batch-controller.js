@@ -5,16 +5,20 @@
  * and sequential file translation.
  */
 
+import { describeApiError } from '../core/api-errors.js';
 import { StateManager } from '../core/state-manager.js';
 import { ApiClient } from '../core/api-client.js';
 import { MessageLogger } from '../ui/message-logger.js';
 import { DomHelpers } from '../ui/dom-helpers.js';
-import { Validators } from '../utils/validators.js';
 import { ApiKeyUtils } from '../utils/api-key-utils.js';
 import { StatusManager } from '../utils/status-manager.js';
 import { ProgressManager } from './progress-manager.js';
+import { renderTranslationTitle } from './progress-title.js';
 import { FileUpload, generateOutputFilename } from '../files/file-upload.js';
 import { TranslationTracker } from './translation-tracker.js';
+import { PreflightModal } from '../ui/preflight-modal.js';
+import { getRulesText as getTermFixRulesText, getMode as getTermFixMode } from './term-fix-panel.js';
+import { t } from '../i18n/i18n.js';
 
 /**
  * Validation helper for early failures
@@ -22,7 +26,7 @@ import { TranslationTracker } from './translation-tracker.js';
  */
 function earlyValidationFail(message) {
     MessageLogger.showMessage(message, 'error');
-    MessageLogger.addLog(`❌ Validation failed: ${message}`);
+    MessageLogger.addLog(t('translation:validation_failed_log', { message }));
     return false;
 }
 
@@ -57,12 +61,29 @@ function getTranslationConfig(file) {
         }
     );
 
+    const operation = file.operation || 'translate';
+    const refineAfter = operation === 'translate' && !!file.refineAfter;
+
+    const ciValue = DomHelpers.getValue('customInstructionSelect') || '';
     const promptOptions = {
-        preserve_technical_content: true,
         text_cleanup: DomHelpers.getElement('textCleanup')?.checked || false,
-        refine: DomHelpers.getElement('refineTranslation')?.checked || false,
-        custom_instruction_file: DomHelpers.getValue('customInstructionSelect') || ''
+        refine: refineAfter,
+        plain_text_mode: DomHelpers.getElement('plainTextMode')?.checked || false,
+        // Sub-option of Plain Text Mode: ignored while the parent is off
+        plain_text_keep_emphasis: Boolean(
+            DomHelpers.getElement('plainTextMode')?.checked
+            && DomHelpers.getElement('plainTextKeepEmphasis')?.checked
+        ),
+        custom_instruction_file: ciValue === '__auto__' ? '' : ciValue
     };
+    if (ciValue === '__auto__') promptOptions.style_auto = true;
+
+    const glossaryId = DomHelpers.getValue('glossarySelect');
+    if (glossaryId === '__auto__') {
+        promptOptions.glossary_auto = true;
+    } else if (glossaryId) {
+        promptOptions.glossary_id = parseInt(glossaryId, 10);
+    }
 
     // Get TTS configuration
     const ttsEnabled = DomHelpers.getElement('ttsEnabled')?.checked || false;
@@ -87,6 +108,18 @@ function getTranslationConfig(file) {
         file_type: file.fileType,
         prompt_options: promptOptions,
         bilingual_output: DomHelpers.getElement('bilingualMode')?.checked || false,
+        refine_only: operation === 'refine',
+        term_fix: operation === 'term_fix'
+            ? { rules_text: getTermFixRulesText(), mode: getTermFixMode() }
+            : null,
+        refine_after: refineAfter,
+        auto_pause_on_rate_limit: !(DomHelpers.getElement('disableAutoPause')?.checked || false),
+        failure_report: DomHelpers.getElement('failureReport')?.checked || false,
+        // Parallel chunk translation; only honored for cloud providers (the
+        // backend forces local providers back to 1).
+        parallel_workers: provider === 'ollama'
+            ? 1
+            : (parseInt(DomHelpers.getValue('parallelWorkers'), 10) || 1),
         tts_enabled: ttsEnabled,
         tts_voice: ttsEnabled ? (DomHelpers.getValue('ttsVoice') || '') : '',
         tts_rate: ttsEnabled ? (DomHelpers.getValue('ttsRate') || '+0%') : '+0%',
@@ -140,7 +173,7 @@ export const BatchController = {
         if (!TranslationTracker.isInitialized || !TranslationTracker.isInitialized()) {
             await new Promise(resolve => setTimeout(resolve, 100));
             if (!TranslationTracker.isInitialized || !TranslationTracker.isInitialized()) {
-                MessageLogger.showMessage('⚠️ System still initializing, please wait...', 'warning');
+                MessageLogger.showMessage(t('translation:system_initializing'), 'warning');
                 return;
             }
         }
@@ -155,7 +188,7 @@ export const BatchController = {
         if (sourceLanguageVal === 'Other') {
             sourceLanguageVal = DomHelpers.getValue('customSourceLang').trim();
             if (!sourceLanguageVal) {
-                return earlyValidationFail('Please specify the custom source language for the batch.');
+                return earlyValidationFail(t('translation:validation_custom_source'));
             }
         }
 
@@ -163,20 +196,27 @@ export const BatchController = {
         if (targetLanguageVal === 'Other') {
             targetLanguageVal = DomHelpers.getValue('customTargetLang').trim();
             if (!targetLanguageVal) {
-                return earlyValidationFail('Please specify the custom target language for the batch.');
+                return earlyValidationFail(t('translation:validation_custom_target'));
             }
+        }
+
+        const hasTermFix = filesToProcess.some(
+            f => f.status === 'Queued' && f.operation === 'term_fix'
+        );
+        if (hasTermFix && !getTermFixRulesText().trim()) {
+            return earlyValidationFail(t('translation:term_fix_no_rules'));
         }
 
         const selectedModel = DomHelpers.getValue('model');
         if (!selectedModel) {
-            return earlyValidationFail('Please select an LLM model for the batch.');
+            return earlyValidationFail(t('translation:validation_model'));
         }
 
         const provider = DomHelpers.getValue('llmProvider');
         if (provider === 'ollama') {
             const ollamaApiEndpoint = DomHelpers.getValue('apiEndpoint').trim();
             if (!ollamaApiEndpoint) {
-                return earlyValidationFail('Ollama API Endpoint cannot be empty for the batch.');
+                return earlyValidationFail(t('translation:validation_ollama_endpoint'));
             }
         }
 
@@ -198,6 +238,11 @@ export const BatchController = {
             StateManager.setState('files.toProcess', filesToProcess);
         }
 
+        // Last chance to adjust the per-run options. Placed after validation so a
+        // run that cannot start reports why instead of showing suggestions first;
+        // resolves true immediately when there is nothing to advise.
+        if (!await PreflightModal.confirm()) return;
+
         StateManager.setState('translation.isBatchActive', true);
 
         const queuedFilesCount = filesToProcess.filter(f => f.status === 'Queued').length;
@@ -206,7 +251,7 @@ export const BatchController = {
         const translateBtn = DomHelpers.getElement('translateBtn');
         if (translateBtn) {
             translateBtn.disabled = true;
-            translateBtn.innerHTML = '⏳ Batch in Progress...';
+            translateBtn.innerHTML = t('translation:batch_in_progress');
         }
 
         const interruptBtn = DomHelpers.getElement('interruptBtn');
@@ -215,8 +260,13 @@ export const BatchController = {
             interruptBtn.disabled = false;
         }
 
-        MessageLogger.addLog(`🚀 Batch translation started for ${queuedFilesCount} file(s).`);
-        MessageLogger.showMessage(`Batch of ${queuedFilesCount} file(s) initiated.`, 'info');
+        MessageLogger.clearAlerts();
+        // Files that could not even be submitted in this batch. Their error
+        // message must stay on screen instead of being replaced by the
+        // success "batch completed" banner.
+        this._startFailures = 0;
+        MessageLogger.addLog(t('translation:batch_started_log', { count: queuedFilesCount }));
+        MessageLogger.showMessage(t('translation:batch_initiated', { count: queuedFilesCount }), 'info');
 
         // Start processing queue
         this.processNextFileInQueue();
@@ -239,14 +289,17 @@ export const BatchController = {
             const translateBtn = DomHelpers.getElement('translateBtn');
             if (translateBtn) {
                 translateBtn.disabled = filesToProcess.length === 0 || !StatusManager.isConnected();
-                translateBtn.innerHTML = '▶️ Start Translation Batch';
+                translateBtn.innerHTML = t('translation:start_batch_with_icon');
             }
 
             DomHelpers.hide('interruptBtn');
 
-            MessageLogger.showMessage('✅ Batch translation completed for all files!', 'success');
-            MessageLogger.addLog('🏁 All files in the batch have been processed.');
-            DomHelpers.setText('currentFileProgressTitle', `📊 Batch Completed`);
+            if (!this._startFailures) {
+                MessageLogger.showMessage(t('translation:batch_completed'), 'success');
+            }
+            this._startFailures = 0;
+            MessageLogger.addLog(t('translation:batch_completed_log'));
+            DomHelpers.setText('currentFileProgressTitle', t('translation:batch_completed_title'));
             return;
         }
 
@@ -254,7 +307,7 @@ export const BatchController = {
 
         const lastTranslationPreview = DomHelpers.getElement('lastTranslationPreview');
         if (lastTranslationPreview) {
-            lastTranslationPreview.innerHTML = '<div style="color: #6b7280; font-style: italic; padding: 10px;">No translation yet...</div>';
+            lastTranslationPreview.innerHTML = `<div style="color: var(--text-muted-light); font-style: italic; padding: 10px;">${t('translation:no_translation_yet')}</div>`;
         }
 
         if (fileToTranslate.fileType === 'epub') {
@@ -265,7 +318,7 @@ export const BatchController = {
 
         this.updateTranslationTitle(fileToTranslate);
         ProgressManager.show();
-        MessageLogger.addLog(`▶️ Starting translation for: ${fileToTranslate.name} (${fileToTranslate.fileType.toUpperCase()})`);
+        MessageLogger.addLog(t('translation:starting_translation_log', { name: fileToTranslate.name, type: fileToTranslate.fileType.toUpperCase() }));
         updateFileStatusInList(fileToTranslate.name, 'Preparing...');
 
         const provider = DomHelpers.getValue('llmProvider');
@@ -273,9 +326,10 @@ export const BatchController = {
         const apiKeyValidation = ApiKeyUtils.validateForProvider(provider, endpoint);
 
         if (!apiKeyValidation.valid) {
-            MessageLogger.addLog(`❌ Error: ${apiKeyValidation.message}`);
+            MessageLogger.addLog(t('translation:api_key_error_log', { message: apiKeyValidation.message }));
             MessageLogger.showMessage(apiKeyValidation.message, 'error');
             updateFileStatusInList(fileToTranslate.name, 'Error: Missing API key');
+            this._startFailures = (this._startFailures || 0) + 1;
             StateManager.setState('translation.currentJob', null);
             this.processNextFileInQueue();
             return;
@@ -283,9 +337,10 @@ export const BatchController = {
 
         // Validate file path
         if (!fileToTranslate.filePath && !fileToTranslate.content) {
-            MessageLogger.addLog(`❌ Critical Error: File ${fileToTranslate.name} has no server path or content`);
-            MessageLogger.showMessage(`Cannot process ${fileToTranslate.name}: file path missing.`, 'error');
+            MessageLogger.addLog(t('translation:critical_no_path_log', { name: fileToTranslate.name }));
+            MessageLogger.showMessage(t('translation:critical_no_path_msg', { name: fileToTranslate.name }), 'error');
             updateFileStatusInList(fileToTranslate.name, 'Path Error');
+            this._startFailures = (this._startFailures || 0) + 1;
             StateManager.setState('translation.currentJob', null);
             this.processNextFileInQueue();
             return;
@@ -300,6 +355,7 @@ export const BatchController = {
                 fileRef: fileToTranslate,
                 translationId: data.translation_id
             });
+            TranslationTracker.registerOwnedJob(data.translation_id);
 
             fileToTranslate.translationId = data.translation_id;
             updateFileStatusInList(fileToTranslate.name, 'Submitted', data.translation_id);
@@ -315,16 +371,18 @@ export const BatchController = {
             });
 
             this.updateTranslationTitle(fileToTranslate);
-            MessageLogger.addLog(`⏳ Translation submitted for ${fileToTranslate.name}...`);
+            MessageLogger.addLog(t('translation:submitted_log', { name: fileToTranslate.name }));
             this.removeFileFromProcessingList(fileToTranslate.name);
 
             const event = new CustomEvent('translationStarted', { detail: { file: fileToTranslate, translationId: data.translation_id } });
             window.dispatchEvent(event);
 
         } catch (error) {
-            MessageLogger.addLog(`❌ Error initiating translation for ${fileToTranslate.name}: ${error.message}`);
-            MessageLogger.showMessage(`Error starting ${fileToTranslate.name}: ${error.message}`, 'error');
+            const errorText = describeApiError(error);
+            MessageLogger.addLog(t('translation:init_error_log', { name: fileToTranslate.name, error: errorText }));
+            MessageLogger.showMessage(t('translation:init_error_msg', { name: fileToTranslate.name, error: errorText }), 'error');
             updateFileStatusInList(fileToTranslate.name, 'Initiation Error');
+            this._startFailures = (this._startFailures || 0) + 1;
             StateManager.setState('translation.currentJob', null);
             this.processNextFileInQueue();
         }
@@ -335,175 +393,9 @@ export const BatchController = {
      * @param {Object} file - File object
      */
     updateTranslationTitle(file) {
-        const titleElement = DomHelpers.getElement('currentFileProgressTitle');
-        if (!titleElement) return;
-
-        // Clear existing content
-        titleElement.innerHTML = '';
-
-        // Create main container with vertical layout
-        const mainContainer = document.createElement('div');
-        mainContainer.style.display = 'flex';
-        mainContainer.style.flexDirection = 'column';
-        mainContainer.style.gap = '8px';
-
-        // Add "Translating" text
-        const translatingText = document.createElement('div');
-        translatingText.textContent = 'Translating';
-        translatingText.style.fontWeight = 'bold';
-        mainContainer.appendChild(translatingText);
-
-        // Create file info container (icon + filename)
-        const fileInfoContainer = document.createElement('div');
-        fileInfoContainer.style.display = 'flex';
-        fileInfoContainer.style.alignItems = 'center';
-        fileInfoContainer.style.gap = '8px';
-
-        // Icon/thumbnail container
-        const iconContainer = document.createElement('span');
-        iconContainer.style.display = 'inline-flex';
-        iconContainer.style.alignItems = 'center';
-        iconContainer.style.fontSize = '24px';
-
-        if (file.fileType === 'epub' && file.thumbnail) {
-            // Show thumbnail
-            const img = document.createElement('img');
-            img.src = `/api/thumbnails/${encodeURIComponent(file.thumbnail)}`;
-            img.alt = 'Cover';
-            img.style.width = '48px';
-            img.style.height = '72px';
-            img.style.objectFit = 'cover';
-            img.style.borderRadius = '3px';
-            img.style.boxShadow = '0 2px 4px rgba(0,0,0,0.2)';
-
-            // Fallback to generic SVG on error
-            img.onerror = () => {
-                iconContainer.innerHTML = this._createGenericEPUBIcon();
-            };
-
-            iconContainer.appendChild(img);
-        } else {
-            // Generic icons
-            iconContainer.innerHTML = this._getFileIcon(file.fileType);
-        }
-
-        fileInfoContainer.appendChild(iconContainer);
-
-        // File name (split name and extension)
-        const fileNameContainer = document.createElement('div');
-        fileNameContainer.style.display = 'flex';
-        fileNameContainer.style.flexDirection = 'column';
-        fileNameContainer.style.gap = '4px';
-
-        // Split filename and extension
-        const lastDotIndex = file.name.lastIndexOf('.');
-        const fileNameWithoutExt = lastDotIndex > 0 ? file.name.substring(0, lastDotIndex) : file.name;
-        const fileExt = lastDotIndex > 0 ? file.name.substring(lastDotIndex) : '';
-
-        // Create container for name + extension
-        const nameRow = document.createElement('div');
-        nameRow.style.display = 'flex';
-        nameRow.style.alignItems = 'baseline';
-        nameRow.style.gap = '2px';
-
-        // File name (bold and larger)
-        const fileNameSpan = document.createElement('span');
-        fileNameSpan.textContent = fileNameWithoutExt;
-        fileNameSpan.style.fontSize = '18px';
-        fileNameSpan.style.fontWeight = 'bold';
-        nameRow.appendChild(fileNameSpan);
-
-        // Extension (normal size)
-        if (fileExt) {
-            const extSpan = document.createElement('span');
-            extSpan.textContent = fileExt;
-            extSpan.style.fontSize = '14px';
-            extSpan.style.color = 'var(--text-muted-light)';
-            nameRow.appendChild(extSpan);
-        }
-
-        fileNameContainer.appendChild(nameRow);
-
-        // Language info (source → target)
-        if (file.sourceLanguage && file.targetLanguage) {
-            const langSpan = document.createElement('div');
-            langSpan.textContent = `${file.sourceLanguage} → ${file.targetLanguage}`;
-            langSpan.style.fontSize = '12px';
-            langSpan.style.color = 'var(--text-muted-light)';
-            langSpan.style.fontWeight = 'normal';
-            fileNameContainer.appendChild(langSpan);
-        }
-
-        fileInfoContainer.appendChild(fileNameContainer);
-
-        // Add file info to main container
-        mainContainer.appendChild(fileInfoContainer);
-
-        // Add main container to title element
-        titleElement.appendChild(mainContainer);
+        renderTranslationTitle(file);
     },
 
-    /**
-     * Get file icon based on file type
-     * @param {string} fileType - File type ('txt', 'epub', 'srt')
-     * @returns {string} HTML string for icon
-     */
-    _getFileIcon(fileType) {
-        if (fileType === 'epub') {
-            return this._createGenericEPUBIcon();
-        } else if (fileType === 'srt') {
-            return '🎬';
-        }
-        return '📄';
-    },
-
-    /**
-     * Create generic EPUB icon as SVG
-     * @returns {string} SVG HTML string
-     */
-    _createGenericEPUBIcon() {
-        return `
-            <svg style="width: 48px; height: 72px;" viewBox="0 0 48 72" xmlns="http://www.w3.org/2000/svg">
-                <!-- Book cover -->
-                <rect x="6" y="3" width="36" height="66" rx="2.5"
-                      fill="#5a8ee8" stroke="#3676d8" stroke-width="2"/>
-                <!-- Book spine line -->
-                <path d="M6 13 L42 13" stroke="#3676d8" stroke-width="1.8"/>
-                <!-- Text lines -->
-                <path d="M10 22 L38 22 M10 32 L38 32 M10 42 L32 42"
-                      stroke="white" stroke-width="2.2" stroke-linecap="round" opacity="0.8"/>
-                <!-- EPUB badge -->
-                <circle cx="24" cy="56" r="5" fill="white" opacity="0.9"/>
-                <text x="24" y="60" text-anchor="middle" font-size="6"
-                      fill="#3676d8" font-weight="bold">E</text>
-            </svg>
-        `;
-    },
-
-    /**
-     * Stop batch translation
-     */
-    stopBatch() {
-        StateManager.setState('translation.isBatchActive', false);
-        StateManager.setState('translation.currentJob', null);
-
-        // Clear saved translation state from localStorage
-        if (TranslationTracker && TranslationTracker.clearTranslationState) {
-            TranslationTracker.clearTranslationState();
-        }
-
-        const translateBtn = DomHelpers.getElement('translateBtn');
-        const filesToProcess = StateManager.getState('files.toProcess') || [];
-        if (translateBtn) {
-            translateBtn.disabled = filesToProcess.length === 0 || !StatusManager.isConnected();
-            translateBtn.innerHTML = '▶️ Start Translation Batch';
-        }
-
-        DomHelpers.hide('interruptBtn');
-
-        MessageLogger.addLog('⏹️ Batch translation stopped');
-        MessageLogger.showMessage('Batch translation stopped', 'info');
-    },
 
     /**
      * Remove file from processing list
@@ -516,7 +408,7 @@ export const BatchController = {
         if (fileIndex !== -1) {
             filesToProcess.splice(fileIndex, 1);
             StateManager.setState('files.toProcess', filesToProcess);
-            MessageLogger.addLog(`🗑️ Removed ${filename} from file list`);
+            MessageLogger.addLog(t('translation:file_removed_log', { name: filename }));
             // Notify file list change to update UI and persist to localStorage
             FileUpload.notifyFileListChanged();
         }

@@ -14,52 +14,20 @@ import { SettingsManager } from '../core/settings-manager.js';
 import { ApiKeyUtils } from '../utils/api-key-utils.js';
 import { StatusManager } from '../utils/status-manager.js';
 import { SearchableSelectFactory } from '../ui/searchable-select.js';
-
-/**
- * Provider logos configuration
- * Using placeholder PNG paths - replace with actual logos
- */
-const PROVIDER_LOGOS = {
-    ollama: '/static/img/providers/ollama.png',
-    poe: '/static/img/providers/poe.png',
-    deepseek: '/static/img/providers/deepseek.png',
-    mistral: '/static/img/providers/mistral.png',
-    gemini: '/static/img/providers/gemini.png',
-    openai: '/static/img/providers/openai.png',
-    openrouter: '/static/img/providers/openrouter.png',
-    nim: '/static/img/providers/nvidia.png'
-};
-
-/**
- * Provider metadata for display
- */
-const PROVIDER_META = {
-    ollama: { name: 'Ollama', description: 'Local' },
-    poe: { name: 'Poe', description: 'Multi-Provider' },
-    deepseek: { name: 'DeepSeek', description: 'Cloud API' },
-    mistral: { name: 'Mistral', description: 'Cloud API' },
-    gemini: { name: 'Gemini', description: 'Cloud' },
-    openai: { name: 'OpenAI', description: 'Compatible' },
-    openrouter: { name: 'OpenRouter', description: '200+ models' },
-    nim: { name: 'NVIDIA NIM', description: 'Cloud API' }
-};
-
-/**
- * Common OpenAI models list
- */
-const OPENAI_MODELS = [
-    { value: 'gpt-4o', label: 'GPT-4o (Latest)' },
-    { value: 'gpt-4o-mini', label: 'GPT-4o Mini' },
-    { value: 'gpt-4-turbo', label: 'GPT-4 Turbo' },
-    { value: 'gpt-4', label: 'GPT-4' },
-    { value: 'gpt-3.5-turbo', label: 'GPT-3.5 Turbo' }
-];
+import { t } from '../i18n/i18n.js';
+import {
+    populateModelSelectInto,
+    setPlaceholderOption as setPlaceholderOptionShared,
+    renderProviderOption,
+    providerDisplayHtml,
+} from './provider-select-helpers.js';
 
 /**
  * Fallback DeepSeek models list (used when API fetch fails)
  */
 const DEEPSEEK_FALLBACK_MODELS = [
-    { value: 'deepseek-chat', label: 'DeepSeek Chat (V3)' },
+    { value: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+    { value: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
     { value: 'deepseek-reasoner', label: 'DeepSeek Reasoner (Thinking)' }
 ];
 
@@ -71,70 +39,64 @@ const DEEPSEEK_FALLBACK_MODELS = [
  */
 const POE_FALLBACK_MODELS = [
     // === Anthropic Claude ===
+    { value: 'claude-sonnet-5.5', label: 'Claude Sonnet 5.5 (1M ctx)', group: 'Anthropic' },
+    { value: 'claude-haiku-5.5', label: 'Claude Haiku 5.5 (1M ctx)', group: 'Anthropic' },
+    { value: 'claude-opus-4.8', label: 'Claude Opus 4.8 (1M ctx)', group: 'Anthropic' },
+    { value: 'claude-sonnet-4.6', label: 'Claude Sonnet 4.6 (983k ctx)', group: 'Anthropic' },
     { value: 'claude-opus-4.5', label: 'Claude Opus 4.5 (196k ctx)', group: 'Anthropic' },
-    { value: 'claude-opus-4.1', label: 'Claude Opus 4.1 (196k ctx)', group: 'Anthropic' },
-    { value: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (983k ctx)', group: 'Anthropic' },
+    { value: 'claude-sonnet-4.5', label: 'Claude Sonnet 4.5 (196k ctx)', group: 'Anthropic' },
     { value: 'claude-haiku-4.5', label: 'Claude Haiku 4.5 (192k ctx)', group: 'Anthropic' },
-    { value: 'Claude-Sonnet-4', label: 'Claude Sonnet 4', group: 'Anthropic' },
-    { value: 'Claude-3.5-Sonnet', label: 'Claude 3.5 Sonnet', group: 'Anthropic' },
-    { value: 'Claude-3.5-Haiku', label: 'Claude 3.5 Haiku', group: 'Anthropic' },
 
     // === OpenAI GPT ===
-    { value: 'gpt-5', label: 'GPT-5 (400k ctx)', group: 'OpenAI' },
-    { value: 'gpt-5-mini', label: 'GPT-5 Mini (400k ctx)', group: 'OpenAI' },
-    { value: 'gpt-5-nano', label: 'GPT-5 Nano (400k ctx)', group: 'OpenAI' },
     { value: 'gpt-5.2', label: 'GPT-5.2 (400k ctx)', group: 'OpenAI' },
     { value: 'gpt-5.1', label: 'GPT-5.1 (400k ctx)', group: 'OpenAI' },
-    { value: 'o3-pro', label: 'o3 Pro (200k ctx, reasoning)', group: 'OpenAI' },
-    { value: 'GPT-4o', label: 'GPT-4o (128k ctx)', group: 'OpenAI' },
-    { value: 'GPT-4o-Mini', label: 'GPT-4o Mini', group: 'OpenAI' },
+    { value: 'gpt-4.1', label: 'GPT-4.1 (1M ctx)', group: 'OpenAI' },
+    { value: 'gpt-4.1-mini', label: 'GPT-4.1 Mini (1M ctx)', group: 'OpenAI' },
+    { value: 'gpt-oss-120b', label: 'GPT-OSS 120B', group: 'OpenAI' },
 
     // === Google Gemini ===
-    { value: 'gemini-3-pro', label: 'Gemini 3 Pro (1M ctx)', group: 'Google' },
+    { value: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (1M ctx)', group: 'Google' },
+    { value: 'gemini-3.8-flash', label: 'Gemini 3.8 Flash (1M ctx)', group: 'Google' },
+    { value: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite (1M ctx)', group: 'Google' },
+    { value: 'gemini-3.1-pro', label: 'Gemini 3.1 Pro (1M ctx)', group: 'Google' },
     { value: 'gemini-3-flash', label: 'Gemini 3 Flash (1M ctx)', group: 'Google' },
-    { value: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro (1M ctx)', group: 'Google' },
-    { value: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash (1M ctx)', group: 'Google' },
-    { value: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash Lite (1M ctx)', group: 'Google' },
 
     // === xAI Grok ===
-    { value: 'grok-4', label: 'Grok 4 (256k ctx)', group: 'xAI' },
-    { value: 'grok-4.1-fast-reasoning', label: 'Grok 4.1 Fast Reasoning (2M ctx)', group: 'xAI' },
-    { value: 'grok-4-fast-reasoning', label: 'Grok 4 Fast Reasoning (2M ctx)', group: 'xAI' },
-    { value: 'grok-4-fast-non-reasoning', label: 'Grok 4 Fast Non-Reasoning (2M ctx)', group: 'xAI' },
+    { value: 'grok-4.7', label: 'Grok 4.7 (500k ctx)', group: 'xAI' },
+    { value: 'grok-4.3', label: 'Grok 4.3 (1M ctx)', group: 'xAI' },
 
     // === DeepSeek ===
-    { value: 'deepseek-r1', label: 'DeepSeek R1 (160k ctx, reasoning)', group: 'DeepSeek' },
-    { value: 'deepseek-v3.2', label: 'DeepSeek V3.2 (164k ctx)', group: 'DeepSeek' },
-    { value: 'deepseek-v3.2-exp', label: 'DeepSeek V3.2 Exp (160k ctx)', group: 'DeepSeek' },
+    { value: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro (1M ctx)', group: 'DeepSeek' },
+    { value: 'deepseek-v4-flash', label: 'DeepSeek V4 Flash (1M ctx)', group: 'DeepSeek' },
+    { value: 'deepseek-v3.2', label: 'DeepSeek V3.2 (128k ctx)', group: 'DeepSeek' },
 
     // === Qwen (Alibaba) ===
-    { value: 'qwen3-max-thinking', label: 'Qwen3 Max Thinking (256k ctx)', group: 'Qwen' },
-    { value: 'qwen3-next-80b', label: 'Qwen3 Next 80B (65k ctx)', group: 'Qwen' },
-    { value: 'qwen-3-next-80b-think', label: 'Qwen3 Next 80B Think (65k ctx)', group: 'Qwen' },
+    { value: 'qwen4-max', label: 'Qwen4 Max (1M ctx)', group: 'Qwen' },
+    { value: 'qwen3.8-flash', label: 'Qwen3.8 Flash (991k ctx)', group: 'Qwen' },
 
     // === GLM (Zhipu) ===
-    { value: 'glm-4.7', label: 'GLM 4.7 (131k ctx)', group: 'GLM' },
-    { value: 'glm-4.7-n', label: 'GLM 4.7-N (205k ctx)', group: 'GLM' },
+    { value: 'glm-5.3', label: 'GLM 5.3 (1M ctx)', group: 'GLM' },
+    { value: 'glm-5.3-flash', label: 'GLM 5.3 Flash (1M ctx)', group: 'GLM' },
     { value: 'glm-4.7-flash', label: 'GLM 4.7 Flash (200k ctx)', group: 'GLM' },
-    { value: 'glm-4.6', label: 'GLM 4.6 (205k ctx)', group: 'GLM' },
+    { value: 'glm-4.6', label: 'GLM 4.6 (203k ctx)', group: 'GLM' },
 
     // === Mistral ===
-    { value: 'mistral-medium-3.1', label: 'Mistral Medium 3.1 (131k ctx)', group: 'Mistral' },
-    { value: 'Mistral-Large', label: 'Mistral Large', group: 'Mistral' },
-    { value: 'Codestral', label: 'Codestral', group: 'Mistral' },
+    { value: 'mistral-large-4', label: 'Mistral Large 4 (524k ctx)', group: 'Mistral' },
+    { value: 'mistral-5-flash', label: 'Mistral 5 Flash (1M ctx)', group: 'Mistral' },
 
     // === MiniMax ===
+    { value: 'minimax-m3', label: 'MiniMax M3 (512k ctx)', group: 'MiniMax' },
+    { value: 'minimax-m2.5', label: 'MiniMax M2.5 (197k ctx)', group: 'MiniMax' },
     { value: 'minimax-m2.1', label: 'MiniMax M2.1 (205k ctx)', group: 'MiniMax' },
-    { value: 'minimax-m2', label: 'MiniMax M2 (200k ctx)', group: 'MiniMax' },
 
     // === Amazon Nova ===
-    { value: 'nova-premier-1.0', label: 'Nova Premier 1.0 (1M ctx)', group: 'Amazon' },
-    { value: 'nova-pro-1.0', label: 'Nova Pro 1.0 (300k ctx)', group: 'Amazon' },
-    { value: 'nova-lite-1.0', label: 'Nova Lite 1.0 (300k ctx)', group: 'Amazon' },
-    { value: 'nova-micro-1.0', label: 'Nova Micro 1.0 (128k ctx)', group: 'Amazon' },
+    { value: 'nova-pro-1.0', label: 'Nova Pro 1.0', group: 'Amazon' },
+    { value: 'nova-lite-1.0', label: 'Nova Lite 1.0', group: 'Amazon' },
+    { value: 'nova-micro-1.0', label: 'Nova Micro 1.0', group: 'Amazon' },
 
     // === Other ===
-    { value: 'kimi-k2-thinking', label: 'Kimi K2 Thinking (256k ctx)', group: 'Other' },
+    { value: 'kimi-k3.1-pro', label: 'Kimi K3.1 Pro (1M ctx)', group: 'Other' },
+    { value: 'kimi-k2.6', label: 'Kimi K2.6 (262k ctx)', group: 'Other' },
     { value: 'manus', label: 'Manus (Autonomous Agent)', group: 'Other' },
 
     // === Poe Assistant Bots ===
@@ -148,16 +110,13 @@ const POE_FALLBACK_MODELS = [
  * See all models at: https://build.nvidia.com/explore/discover
  */
 const NIM_FALLBACK_MODELS = [
-    { value: 'meta/llama-3.1-8b-instruct', label: 'Llama 3.1 8B Instruct (128k ctx)' },
-    { value: 'meta/llama-3.1-70b-instruct', label: 'Llama 3.1 70B Instruct (128k ctx)' },
-    { value: 'meta/llama-3.1-405b-instruct', label: 'Llama 3.1 405B Instruct (128k ctx)' },
-    { value: 'meta/llama-3.2-1b-instruct', label: 'Llama 3.2 1B Instruct (128k ctx)' },
-    { value: 'meta/llama-3.2-3b-instruct', label: 'Llama 3.2 3B Instruct (128k ctx)' },
-    { value: 'mistralai/mistral-nemo-12b-instruct', label: 'Mistral Nemo 12B Instruct (128k ctx)' },
-    { value: 'mistralai/mixtral-8x7b-instruct-v0.1', label: 'Mixtral 8x7B Instruct v0.1 (32k ctx)' },
-    { value: 'nvidia/llama-3.1-nemotron-70b-instruct', label: 'Llama 3.1 Nemotron 70B Instruct (128k ctx)' },
-    { value: 'deepseek-ai/deepseek-v3', label: 'DeepSeek V3 (128k ctx)' },
-    { value: 'deepseek-ai/deepseek-r1', label: 'DeepSeek R1 (128k ctx)' }
+    { value: 'moonshotai/kimi-k3.1-pro', label: 'Kimi K3.1 Pro' },
+    { value: 'qwen/qwen4-35b-a3b', label: 'Qwen4 35B A3B' },
+    { value: 'z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash' },
+    { value: 'minimaxai/minimax-m3.1-flash', label: 'MiniMax M3.1 Flash' },
+    { value: 'nvidia/nemotron-3-ultra-550b-a55b', label: 'Nemotron 3 Ultra 550B A55B' },
+    { value: 'nvidia/nemotron-3.5-lightning-30b-a3b', label: 'Nemotron 3.5 Lightning 30B A3B' },
+    { value: 'google/gemma-3-12b-it', label: 'Gemma 3 12B IT' }
 ];
 
 /**
@@ -166,19 +125,24 @@ const NIM_FALLBACK_MODELS = [
  */
 const OPENROUTER_FALLBACK_MODELS = [
     // Cheap models
-    { value: 'google/gemini-2.0-flash-001', label: 'Gemini 2.0 Flash' },
-    { value: 'meta-llama/llama-3.3-70b-instruct', label: 'Llama 3.3 70B' },
-    { value: 'qwen/qwen-2.5-72b-instruct', label: 'Qwen 2.5 72B' },
-    { value: 'mistralai/mistral-small-24b-instruct-2501', label: 'Mistral Small 24B' },
+    { value: 'qwen/qwen4-35b-a3b', label: 'Qwen4 35B A3B' },
+    { value: 'z-ai/glm-5.3-flash', label: 'GLM 5.3 Flash' },
+    { value: 'mistralai/mistral-5-flash', label: 'Mistral 5 Flash' },
+    { value: 'deepseek/deepseek-v4-flash', label: 'DeepSeek V4 Flash' },
+    { value: 'openai/gpt-6-luna', label: 'GPT-6 Luna' },
+    { value: 'anthropic/claude-haiku-5.5', label: 'Claude Haiku 5.5' },
     // Mid-tier models
-    { value: 'anthropic/claude-3-5-haiku-20241022', label: 'Claude 3.5 Haiku' },
-    { value: 'openai/gpt-4o-mini', label: 'GPT-4o Mini' },
-    { value: 'google/gemini-1.5-pro', label: 'Gemini 1.5 Pro' },
-    { value: 'deepseek/deepseek-chat', label: 'DeepSeek Chat' },
+    { value: 'google/gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash Lite' },
+    { value: 'meta-llama/llama-4-maverick', label: 'Llama 4 Maverick' },
+    { value: 'mistralai/mistral-large-4-0', label: 'Mistral Large 4' },
+    { value: 'google/gemini-3.6-flash', label: 'Gemini 3.6 Flash' },
+    { value: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+    { value: 'openai/gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+    { value: 'qwen/qwen4-max', label: 'Qwen4 Max' },
     // Premium models
-    { value: 'anthropic/claude-sonnet-4', label: 'Claude Sonnet 4' },
-    { value: 'openai/gpt-4o', label: 'GPT-4o' },
-    { value: 'anthropic/claude-3-5-sonnet-20241022', label: 'Claude 3.5 Sonnet' }
+    { value: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen' },
+    { value: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
+    { value: 'openai/gpt-6.2-sol', label: 'GPT-6.2 Sol' }
 ];
 
 /**
@@ -190,15 +154,341 @@ let ollamaRetryTimer = null;
 let ollamaRetryCount = 0;
 
 /**
- * Format price for display (per 1M tokens)
- * @param {number} price - Price per 1M tokens
- * @returns {string} Formatted price string
+ * Monotonically increasing token of the latest model-list request. Every
+ * loadModels() call takes a new token; a response (or error) whose token is
+ * no longer the latest is discarded without touching the DOM or the state,
+ * so a slow answer for provider X cannot overwrite the list after the user
+ * switched to provider Y (or re-triggered a load for the same provider).
  */
-function formatPrice(price) {
-    if (price === 0) return 'Free';
-    if (price < 0.01) return '<$0.01';
-    if (price < 1) return `$${price.toFixed(2)}`;
-    return `$${price.toFixed(2)}`;
+let latestModelLoadToken = 0;
+
+/** Map backend `{id, name}` models to the `{value, label}` dropdown shape. */
+function toValueLabel(models) {
+    return models.map(m => ({ value: m.id, label: m.name || m.id }));
+}
+
+/** Same as toValueLabel, keeping `context_length` for the tooltip. */
+function toValueLabelWithContext(models) {
+    return models.map(m => ({ value: m.id, label: m.name || m.id, context_length: m.context_length }));
+}
+
+/**
+ * Shared success path: populate the dropdown, log, lock the .env model when
+ * the provider opts in, restore the saved selection, refresh the model
+ * recommendation, publish the available models and mark the provider as
+ * connected.
+ */
+function applyLoadedModels(ctx, data) {
+    const { provider, cfg } = ctx;
+    MessageLogger.showMessage('', '');
+    const models = cfg.formatModels ? cfg.formatModels(data.models) : data.models;
+    const envModelApplied = populateModelSelect(models, data.default, provider);
+    MessageLogger.addLog(t(cfg.successLogKey, cfg.successLogParams ? cfg.successLogParams(data) : { count: data.count }));
+
+    // If .env model was found and applied, lock it in
+    if (cfg.lockEnvModel && envModelApplied && data.default) {
+        SettingsManager.markEnvModelApplied();
+    }
+
+    // Apply saved model preference if any (skipped if .env model was applied)
+    SettingsManager.applyPendingModelSelection();
+    ModelDetector.checkAndShowRecommendation();
+
+    StateManager.setState('models.availableModels', cfg.availableModels ? cfg.availableModels(models) : models);
+    StatusManager.setConnected(provider, data.count);
+}
+
+/** Publish a static fallback list in state and keep the provider "connected". */
+function publishFallbackList(provider, fallback) {
+    StateManager.setState('models.availableModels', fallback.models.map(m => m.value));
+    StatusManager.setConnected(provider, fallback.models.length);
+}
+
+/**
+ * Default handler for an empty / error-carrying response:
+ *   - providers with a `fallback` config switch to their static list,
+ *   - the others surface the error and leave a "no models" placeholder.
+ */
+function handleEmptyResponse(ctx, data) {
+    const { provider, cfg, modelSelect } = ctx;
+    const errorMessage = data.error || t(cfg.emptyDefaultKey);
+    if (cfg.fallback) {
+        MessageLogger.showMessage(t(cfg.fallback.emptyMessageKey, { message: errorMessage }), 'warning');
+        populateModelSelect(cfg.fallback.models, cfg.fallback.defaultModel, provider);
+        MessageLogger.addLog(t(cfg.fallback.emptyLogKey));
+        publishFallbackList(provider, cfg.fallback);
+        return;
+    }
+    MessageLogger.showMessage(t('settings:no_models_warning', { message: errorMessage }), 'error');
+    setPlaceholderOption(modelSelect, 'settings:search_models_no_models_available');
+    if (cfg.emptyLogKey) MessageLogger.addLog(t(cfg.emptyLogKey));
+    StatusManager.setError(t('settings:status_no_models'));
+}
+
+/**
+ * Default handler for a failed request: fallback list when the provider has
+ * one, otherwise an error message plus an "error" placeholder.
+ */
+function handleRequestError(ctx, error) {
+    const { provider, cfg, modelSelect } = ctx;
+    const params = { error: error.message };
+    if (cfg.fallback) {
+        MessageLogger.showMessage(t(cfg.fallback.errorMessageKey, params), 'warning');
+        MessageLogger.addLog(t(cfg.fallback.errorLogKey, params));
+        populateModelSelect(cfg.fallback.models, cfg.fallback.defaultModel, provider);
+        publishFallbackList(provider, cfg.fallback);
+        return;
+    }
+    MessageLogger.showMessage(t(cfg.errorMessageKey, params), 'error');
+    if (cfg.errorLogKey) MessageLogger.addLog(t(cfg.errorLogKey, params));
+    setPlaceholderOption(modelSelect, 'settings:search_models_error');
+    StatusManager.setError(error.message);
+}
+
+/**
+ * No usable OpenAI model list: show the error and leave the select empty.
+ * The built-in catalog for api.openai.com lives on the server only
+ * (src/utils/openai_models.py) and arrives as status "openai_static".
+ */
+function showOpenAIModelsError(ctx, errorMsg) {
+    setPlaceholderOption(ctx.modelSelect, 'settings:search_models_no_check_endpoint');
+    StateManager.setState('models.availableModels', []);
+    StatusManager.setError(errorMsg);
+}
+
+/**
+ * Per-provider model-loading configuration consumed by
+ * ProviderManager.loadModels(). Fields:
+ *   loadingKey        i18n key of the "loading" placeholder
+ *   apiKeyInput       id of the API-key input (read via ApiKeyUtils)
+ *   missingKeyMessage when set, an empty API key aborts the load with this
+ *                     warning and an "enter key first" placeholder
+ *   prepare(ctx)      optional synchronous hook run before the request
+ *   requestOptions(ctx, apiKey)  options passed to ApiClient.getModels
+ *   formatModels      optional mapping of `data.models` before rendering
+ *   availableModels   optional mapping of the rendered list into state
+ *   lockEnvModel      call SettingsManager.markEnvModelApplied() when the
+ *                     .env default model was found
+ *   successLogKey / successLogParams  log line after a successful load
+ *   emptyDefaultKey   message used when an empty response carries no error
+ *   emptyLogKey       optional log line for an empty response (no fallback)
+ *   errorMessageKey / errorLogKey     messages for a failed request (no fallback)
+ *   fallback          static list used on empty response or request failure
+ *   beforeSuccess(ctx) optional hook run before the shared success path
+ *   onEmpty(ctx, data) optional replacement of handleEmptyResponse
+ *   onData(ctx, data)  optional replacement of the whole response handling
+ *   onError(ctx, error) optional replacement of handleRequestError
+ */
+const MODEL_LOADERS = {
+    ollama: {
+        loadingKey: 'settings:search_models_loading',
+        requestOptions: (ctx) => {
+            ctx.apiEndpoint = DomHelpers.getValue('apiEndpoint');
+            return { apiEndpoint: ctx.apiEndpoint };
+        },
+        lockEnvModel: true,
+        successLogKey: 'settings:models_loaded_ollama_log',
+        successLogParams: (data) => ({ count: data.count, default: data.default }),
+        // Success - stop auto-retry
+        beforeSuccess: (ctx) => ctx.manager.stopOllamaAutoRetry(),
+        onEmpty: (ctx, data) => {
+            // No models available - start auto-retry
+            const errorMessage = data.error || t('settings:no_models_default');
+
+            // Show message only after several retries
+            if (ollamaRetryCount >= OLLAMA_MAX_SILENT_RETRIES) {
+                MessageLogger.showMessage(t('settings:no_models_warning', { message: errorMessage }), 'error');
+                MessageLogger.addLog(t('settings:waiting_for_ollama_log', { endpoint: ctx.apiEndpoint, interval: OLLAMA_RETRY_INTERVAL / 1000 }));
+            }
+
+            setPlaceholderOption(ctx.modelSelect, 'settings:search_models_waiting_ollama');
+            StatusManager.setWaiting(t('settings:search_models_waiting_ollama'));
+            ctx.manager.startOllamaAutoRetry();
+        },
+        onError: (ctx) => {
+            // Connection error - start auto-retry
+            if (ollamaRetryCount >= OLLAMA_MAX_SILENT_RETRIES) {
+                MessageLogger.showMessage(t('settings:waiting_for_ollama_msg'), 'warning');
+                MessageLogger.addLog(t('settings:ollama_not_accessible_log', { interval: OLLAMA_RETRY_INTERVAL / 1000 }));
+            }
+
+            setPlaceholderOption(ctx.modelSelect, 'settings:search_models_waiting_ollama');
+            StatusManager.setDisconnected(t('settings:status_not_accessible'));
+            ctx.manager.startOllamaAutoRetry();
+        },
+    },
+
+    gemini: {
+        loadingKey: 'settings:search_models_loading_gemini',
+        apiKeyInput: 'geminiApiKey',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        lockEnvModel: true,
+        successLogKey: 'settings:models_loaded_gemini_log',
+        emptyDefaultKey: 'settings:no_models_gemini',
+        emptyLogKey: 'settings:models_no_gemini_log',
+        errorMessageKey: 'settings:gemini_fetch_error',
+        errorLogKey: 'settings:gemini_fetch_error_log',
+    },
+
+    /**
+     * OpenAI-compatible endpoints. For api.openai.com the server answers with
+     * its built-in catalog ("openai_static") when the live fetch fails. Any
+     * other failure, and every custom endpoint failure, surfaces the error:
+     * the client keeps no model list of its own.
+     */
+    openai: {
+        loadingKey: 'settings:search_models_loading',
+        apiKeyInput: 'openaiApiKey',
+        prepare: (ctx) => {
+            ctx.apiEndpoint = DomHelpers.getValue('openaiEndpoint') || 'https://api.openai.com/v1/chat/completions';
+            const isLocalHttps = /^https:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i.test(ctx.apiEndpoint);
+            if (isLocalHttps) {
+                MessageLogger.addLog(t('settings:openai_local_https_warning_log', { host: ctx.apiEndpoint.slice(8) }));
+            }
+        },
+        requestOptions: (ctx, apiKey) => ({ apiKey, apiEndpoint: ctx.apiEndpoint }),
+        formatModels: toValueLabel,
+        availableModels: (models) => models.map(m => m.value),
+        lockEnvModel: true,
+        successLogKey: 'settings:openai_models_loaded_log',
+        onData: (ctx, data) => {
+            const hasModels = data.models && data.models.length > 0;
+
+            if (data.status === 'openai_connected' && hasModels) {
+                applyLoadedModels(ctx, data);
+                return;
+            }
+
+            if (data.status === 'openai_static' && hasModels) {
+                const reason = data.error ? ` (${data.error})` : '';
+                MessageLogger.showMessage(t('settings:openai_static_warning', { reason }), 'warning');
+                MessageLogger.addLog(t('settings:openai_static_log', { reason }));
+
+                const formattedModels = toValueLabel(data.models);
+                populateModelSelect(formattedModels, data.default, 'openai');
+                SettingsManager.applyPendingModelSelection();
+                ModelDetector.checkAndShowRecommendation();
+
+                StateManager.setState('models.availableModels', formattedModels.map(m => m.value));
+                StatusManager.setConnected('openai', data.count);
+                return;
+            }
+
+            // openai_error, or any other answer: surface the error
+            const errorMsg = data.error || t('settings:openai_endpoint_error_default');
+            MessageLogger.showMessage(t('settings:openai_endpoint_error_warning', { error: errorMsg }), 'warning');
+            MessageLogger.addLog(t('settings:openai_endpoint_error_log', { error: errorMsg }));
+            showOpenAIModelsError(ctx, errorMsg);
+        },
+        onError: (ctx, error) => {
+            MessageLogger.showMessage(t('settings:openai_cannot_reach_endpoint', { error: error.message }), 'warning');
+            MessageLogger.addLog(t('settings:openai_connection_error_log', { error: error.message }));
+            showOpenAIModelsError(ctx, error.message);
+        },
+    },
+
+    // Text-only models, sorted by price
+    openrouter: {
+        loadingKey: 'settings:search_models_loading_openrouter',
+        apiKeyInput: 'openrouterApiKey',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        availableModels: (models) => models.map(m => m.id),
+        lockEnvModel: true,
+        successLogKey: 'settings:openrouter_models_loaded_log',
+        emptyDefaultKey: 'settings:openrouter_default_error',
+        fallback: {
+            models: OPENROUTER_FALLBACK_MODELS,
+            defaultModel: 'anthropic/claude-sonnet-5.5',
+            emptyMessageKey: 'settings:openrouter_fallback_warn',
+            emptyLogKey: 'settings:openrouter_fallback_log',
+            errorMessageKey: 'settings:openrouter_fetch_error_msg',
+            errorLogKey: 'settings:openrouter_fetch_error_log',
+        },
+    },
+
+    mistral: {
+        loadingKey: 'settings:search_models_loading_mistral',
+        apiKeyInput: 'mistralApiKey',
+        missingKeyMessage: 'settings:mistral_key_required',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        formatModels: toValueLabelWithContext,
+        availableModels: (models) => models.map(m => m.value),
+        successLogKey: 'settings:mistral_models_loaded_log',
+        emptyDefaultKey: 'settings:mistral_no_models_default',
+        errorMessageKey: 'settings:mistral_error',
+    },
+
+    deepseek: {
+        loadingKey: 'settings:search_models_loading_deepseek',
+        apiKeyInput: 'deepseekApiKey',
+        missingKeyMessage: 'settings:deepseek_key_required',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        formatModels: toValueLabelWithContext,
+        availableModels: (models) => models.map(m => m.value),
+        successLogKey: 'settings:deepseek_models_loaded_log',
+        emptyDefaultKey: 'settings:deepseek_default_error',
+        fallback: {
+            models: DEEPSEEK_FALLBACK_MODELS,
+            defaultModel: 'deepseek-v4-pro',
+            emptyMessageKey: 'settings:deepseek_fallback_msg',
+            emptyLogKey: 'settings:deepseek_fallback_log',
+            errorMessageKey: 'settings:deepseek_error_fallback_msg',
+            errorLogKey: 'settings:deepseek_error_fallback_log',
+        },
+    },
+
+    nim: {
+        loadingKey: 'settings:search_models_loading_nim',
+        apiKeyInput: 'nimApiKey',
+        missingKeyMessage: 'settings:nim_key_required',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        formatModels: toValueLabelWithContext,
+        availableModels: (models) => models.map(m => m.value),
+        successLogKey: 'settings:nim_models_loaded_log',
+        emptyDefaultKey: 'settings:nim_default_error',
+        fallback: {
+            models: NIM_FALLBACK_MODELS,
+            defaultModel: 'moonshotai/kimi-k3.1-pro',
+            // NIM and Poe reuse the generic DeepSeek-named fallback messages.
+            emptyMessageKey: 'settings:deepseek_fallback_msg',
+            emptyLogKey: 'settings:nim_fallback_log',
+            errorMessageKey: 'settings:deepseek_error_fallback_msg',
+            errorLogKey: 'settings:nim_error_fallback_log',
+        },
+    },
+
+    poe: {
+        loadingKey: 'settings:search_models_loading_poe',
+        apiKeyInput: 'poeApiKey',
+        missingKeyMessage: 'settings:poe_key_required',
+        requestOptions: (ctx, apiKey) => ({ apiKey }),
+        // Models are passed through as-is (same format as OpenRouter)
+        availableModels: (models) => models.map(m => m.id),
+        successLogKey: 'settings:poe_models_loaded_log',
+        emptyDefaultKey: 'settings:poe_default_error',
+        fallback: {
+            models: POE_FALLBACK_MODELS,
+            defaultModel: 'claude-sonnet-5.5',
+            emptyMessageKey: 'settings:deepseek_fallback_msg',
+            emptyLogKey: 'settings:poe_fallback_log',
+            errorMessageKey: 'settings:deepseek_error_fallback_msg',
+            errorLogKey: 'settings:poe_error_fallback_log',
+        },
+    },
+};
+
+/**
+ * Replace the model dropdown content with a single placeholder option whose
+ * text comes from i18n key `i18nKey`. The data-i18n attribute ensures
+ * applyToDOM re-translates it on language switch — so a dropdown stuck in
+ * "Loading...", "Waiting for Ollama", "Enter API key first", etc. follows
+ * the UI locale without requiring us to re-run the original load logic.
+ */
+function setPlaceholderOption(modelSelect, i18nKey) {
+    // Delegates to the shared helper so Settings + Sample dropdowns share the
+    // same placeholder semantics (data-i18n keeps the text reactive on locale
+    // switch).
+    setPlaceholderOptionShared(modelSelect, i18nKey);
 }
 
 /**
@@ -212,139 +502,18 @@ function populateModelSelect(models, defaultModel = null, provider = 'ollama') {
     const modelSelect = DomHelpers.getElement('model');
     if (!modelSelect) return false;
 
-    modelSelect.innerHTML = '';
-    let defaultModelFound = false;
+    // All per-provider rendering (Gemini token labels, OpenRouter / Poe
+    // pricing labels, Poe optgroups, Mistral / DeepSeek / NIM tooltips,
+    // Ollama plain strings) lives in the shared helper; this wrapper just
+    // targets the Settings dropdown and fires the legacy `modelChanged`
+    // CustomEvent the cost estimator listens to.
+    const defaultFound = populateModelSelectInto(modelSelect, models, defaultModel, provider);
 
-    if (provider === 'gemini') {
-        models.forEach(model => {
-            const option = document.createElement('option');
-            option.value = model.name;
-            option.textContent = model.displayName || model.name;
-            // Full description in tooltip
-            let tooltip = [];
-            if (model.description) tooltip.push(model.description);
-            tooltip.push(`Input: ${model.inputTokenLimit || 'N/A'} tokens, Output: ${model.outputTokenLimit || 'N/A'} tokens`);
-            option.title = tooltip.join(' | ');
-            if (model.name === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-            modelSelect.appendChild(option);
-        });
-    } else if (provider === 'openai') {
-        models.forEach(model => {
-            const option = document.createElement('option');
-            option.value = model.value;
-            option.textContent = model.label;
-            if (model.value === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-            modelSelect.appendChild(option);
-        });
-    } else if (provider === 'openrouter' || provider === 'poe') {
-        // OpenRouter and Poe share the same pricing display format
-        // Poe additionally supports grouping by owned_by and request-based pricing
-        let currentGroup = null;
-        let optgroup = null;
+    window.dispatchEvent(new CustomEvent('modelChanged', {
+        detail: { value: modelSelect.value }
+    }));
 
-        models.forEach(model => {
-            // For Poe: group by owned_by or fallback group
-            if (provider === 'poe') {
-                const groupKey = model.group || model.owned_by;
-                if (groupKey && groupKey !== currentGroup) {
-                    currentGroup = groupKey;
-                    optgroup = document.createElement('optgroup');
-                    optgroup.label = currentGroup;
-                    modelSelect.appendChild(optgroup);
-                }
-            }
-
-            const option = document.createElement('option');
-            const modelId = model.id || model.value;
-            option.value = modelId;
-
-            // Format label with pricing info if available
-            if (model.pricing && (model.pricing.prompt_per_million !== undefined || model.pricing.request)) {
-                if (model.pricing.request && model.pricing.request > 0) {
-                    // Request-based pricing (Poe specific)
-                    option.textContent = `${model.name || modelId} ($${model.pricing.request.toFixed(4)}/req)`;
-                } else {
-                    // Token-based pricing (shared format)
-                    const inputPrice = formatPrice(model.pricing.prompt_per_million);
-                    const outputPrice = formatPrice(model.pricing.completion_per_million);
-                    option.textContent = `${model.name || modelId} (In: ${inputPrice}/M, Out: ${outputPrice}/M)`;
-                }
-            } else {
-                // Fallback format (no pricing)
-                option.textContent = model.label || model.name || modelId;
-            }
-
-            // Build tooltip
-            let tooltip = [];
-            if (model.context_length) {
-                tooltip.push(`Context: ${model.context_length} tokens`);
-            }
-            if (model.description) {
-                tooltip.push(model.description);
-            }
-            option.title = tooltip.length > 0 ? tooltip.join(' | ') : '';
-
-            if (modelId === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-
-            // Add to optgroup if exists (Poe), otherwise to select
-            if (optgroup) {
-                optgroup.appendChild(option);
-            } else {
-                modelSelect.appendChild(option);
-            }
-        });
-    } else if (provider === 'mistral') {
-        models.forEach(model => {
-            const option = document.createElement('option');
-            option.value = model.value;
-            option.textContent = model.label;
-            if (model.context_length) {
-                option.title = `Context: ${model.context_length} tokens`;
-            }
-            if (model.value === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-            modelSelect.appendChild(option);
-        });
-    } else if (provider === 'deepseek' || provider === 'nim') {
-        models.forEach(model => {
-            const option = document.createElement('option');
-            option.value = model.value;
-            option.textContent = model.label;
-            if (model.context_length) {
-                option.title = `Context: ${model.context_length} tokens`;
-            }
-            if (model.value === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-            modelSelect.appendChild(option);
-        });
-    } else {
-        // Ollama - models are strings
-        models.forEach(modelName => {
-            const option = document.createElement('option');
-            option.value = modelName;
-            option.textContent = modelName;
-            if (modelName === defaultModel) {
-                option.selected = true;
-                defaultModelFound = true;
-            }
-            modelSelect.appendChild(option);
-        });
-    }
-
-    return defaultModelFound;
+    return defaultFound;
 }
 
 export const ProviderManager = {
@@ -375,7 +544,7 @@ export const ProviderManager = {
                 endpointTimeout = setTimeout(() => {
                     const currentProvider = DomHelpers.getValue('llmProvider');
                     if (currentProvider === 'openai') {
-                        this.loadOpenAIModels();
+                        this.loadModels('openai');
                     }
                 }, 500); // Wait 500ms after user stops typing
             });
@@ -395,15 +564,44 @@ export const ProviderManager = {
         const serverConfig = StateManager.getState('ui.defaultConfig');
         if (serverConfig) {
             console.log('[ProviderManager] Config already loaded, loading models immediately');
+            this.applyServerDefaultProvider(serverConfig);
             this.toggleProviderSettings(true);
         } else {
             // Listen for server config to be loaded, THEN load models with correct endpoint
             console.log('[ProviderManager] Waiting for defaultConfigLoaded event');
             window.addEventListener('defaultConfigLoaded', () => {
                 console.log('[ProviderManager] Server config loaded, now loading models with correct endpoint');
+                this.applyServerDefaultProvider(StateManager.getState('ui.defaultConfig'));
                 this.toggleProviderSettings(true);
             }, { once: true });
         }
+    },
+
+    /**
+     * Select the provider configured on the server (LLM_PROVIDER) when this
+     * browser has no saved choice. Without it the select keeps its first
+     * option (Ollama) even when the .env configures another provider.
+     * A provider the user picked before (lastProvider) always wins.
+     * @param {Object} serverConfig - Response of /api/config
+     */
+    applyServerDefaultProvider(serverConfig) {
+        const provider = serverConfig && serverConfig.llm_provider;
+        if (!provider || SettingsManager.getLocalPreferences().lastProvider) {
+            return;
+        }
+
+        const providerSelect = DomHelpers.getElement('llmProvider');
+        if (!providerSelect || !Array.from(providerSelect.options).some(opt => opt.value === provider)) {
+            return;
+        }
+
+        providerSelect.value = provider;
+        const instance = SearchableSelectFactory.get('llmProvider');
+        if (instance) {
+            instance.refresh();
+        }
+        this.updateProviderDisplay(provider);
+        console.log('[ProviderManager] Applying LLM_PROVIDER from server:', provider);
     },
 
     /**
@@ -412,32 +610,17 @@ export const ProviderManager = {
     initSearchableProviderSelect() {
         const providerSelect = DomHelpers.getElement('llmProvider');
         if (providerSelect) {
+            // Logo+name+description row and selected-chip rendering are
+            // factored into provider-select-helpers.js so the Sample tab
+            // column dropdowns produce visually identical UI.
             SearchableSelectFactory.create('llmProvider', {
-                placeholder: 'Search providers...',
+                placeholderKey: 'settings:search_providers_placeholder',
                 showBadge: false,
-                renderOption: (opt) => {
-                    const logo = PROVIDER_LOGOS[opt.value] || '';
-                    const meta = PROVIDER_META[opt.value] || { name: opt.label, description: '' };
-                    const checkmark = opt.selected
-                        ? '<span class="option-check material-symbols-outlined">check</span>'
-                        : '<span class="option-check"></span>';
-
-                    return `
-                        ${checkmark}
-                        <span class="provider-option">
-                            <img src="${logo}" alt="" class="provider-logo" onerror="this.style.display='none'">
-                            <span class="provider-name">${DomHelpers.escapeHtml(meta.name)}</span>
-                            <span class="provider-description">${DomHelpers.escapeHtml(meta.description)}</span>
-                        </span>
-                    `;
-                },
+                renderOption: renderProviderOption,
                 onSelect: (option) => {
-                    // Update display with logo
                     this.updateProviderDisplay(option.value);
                 }
             });
-
-            // Set initial display with logo
             const currentValue = providerSelect.value;
             if (currentValue) {
                 this.updateProviderDisplay(currentValue);
@@ -452,15 +635,7 @@ export const ProviderManager = {
     updateProviderDisplay(providerValue) {
         const instance = SearchableSelectFactory.get('llmProvider');
         if (instance && instance.displayText) {
-            const logo = PROVIDER_LOGOS[providerValue] || '';
-            const meta = PROVIDER_META[providerValue] || { name: providerValue, description: '' };
-
-            instance.displayText.innerHTML = `
-                <span class="provider-option">
-                    <img src="${logo}" alt="" class="provider-logo" onerror="this.style.display='none'">
-                    <span class="provider-name">${DomHelpers.escapeHtml(meta.name)}</span>
-                </span>
-            `;
+            instance.displayText.innerHTML = providerDisplayHtml(providerValue);
         }
     },
 
@@ -471,12 +646,15 @@ export const ProviderManager = {
         const modelSelect = DomHelpers.getElement('model');
         if (modelSelect) {
             SearchableSelectFactory.create('model', {
-                placeholder: 'Search models...',
+                placeholderKey: 'settings:search_models_placeholder',
                 allowCustomValue: true, // Allow custom bot names for Poe
                 onSelect: (option) => {
                     // Trigger model detection check
                     ModelDetector.checkAndShowRecommendation();
                     StateManager.setState('ui.currentModel', option.value);
+                    window.dispatchEvent(new CustomEvent('modelChanged', {
+                        detail: { value: option.value }
+                    }));
                 }
             });
         }
@@ -516,7 +694,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadOllamaModels();
+            if (loadModels) this.loadModels('ollama');
         } else if (provider === 'poe') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -527,7 +705,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'block';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadPoeModels();
+            if (loadModels) this.loadModels('poe');
         } else if (provider === 'gemini') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'block';
@@ -538,7 +716,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadGeminiModels();
+            if (loadModels) this.loadModels('gemini');
         } else if (provider === 'openai') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -549,7 +727,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadOpenAIModels();
+            if (loadModels) this.loadModels('openai');
         } else if (provider === 'openrouter') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -560,7 +738,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadOpenRouterModels();
+            if (loadModels) this.loadModels('openrouter');
         } else if (provider === 'mistral') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -571,7 +749,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadMistralModels();
+            if (loadModels) this.loadModels('mistral');
         } else if (provider === 'deepseek') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -582,7 +760,7 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'block';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'none';
-            if (loadModels) this.loadDeepSeekModels();
+            if (loadModels) this.loadModels('deepseek');
         } else if (provider === 'nim') {
             DomHelpers.hide('ollamaSettings');
             if (geminiSettings) geminiSettings.style.display = 'none';
@@ -593,7 +771,16 @@ export const ProviderManager = {
             if (deepseekSettings) deepseekSettings.style.display = 'none';
             if (poeSettings) poeSettings.style.display = 'none';
             if (nimSettings) nimSettings.style.display = 'block';
-            if (loadModels) this.loadNimModels();
+            if (loadModels) this.loadModels('nim');
+        }
+
+        // Parallel translation is only useful for cloud providers; a single
+        // local Ollama instance serializes requests anyway (mirrors the backend
+        // LOCAL_PROVIDERS gate). Hide the control for local providers.
+        const parallelGroup = DomHelpers.getElement('parallelWorkersGroup');
+        if (parallelGroup) {
+            const isLocal = provider === 'ollama';
+            parallelGroup.style.display = isLocal ? 'none' : 'block';
         }
     },
 
@@ -601,114 +788,67 @@ export const ProviderManager = {
      * Refresh models for current provider
      */
     refreshModels() {
-        const provider = DomHelpers.getValue('llmProvider');
-
-        if (provider === 'ollama') {
-            this.loadOllamaModels();
-        } else if (provider === 'poe') {
-            this.loadPoeModels();
-        } else if (provider === 'gemini') {
-            this.loadGeminiModels();
-        } else if (provider === 'openai') {
-            this.loadOpenAIModels();
-        } else if (provider === 'openrouter') {
-            this.loadOpenRouterModels();
-        } else if (provider === 'mistral') {
-            this.loadMistralModels();
-        } else if (provider === 'deepseek') {
-            this.loadDeepSeekModels();
-        } else if (provider === 'nim') {
-            this.loadNimModels();
-        }
+        // Unknown providers are ignored by loadModels()
+        this.loadModels(DomHelpers.getValue('llmProvider'));
     },
 
     /**
-     * Load Ollama models with auto-retry on failure
+     * Load the model list for `provider` using its MODEL_LOADERS config.
+     * Only the latest request may write to the DOM / state: an older
+     * response or error is dropped once a newer load has started or the
+     * selected provider no longer matches.
+     * @param {string} provider - Provider id ('ollama', 'gemini', ...)
      */
-    async loadOllamaModels() {
+    async loadModels(provider) {
+        const cfg = MODEL_LOADERS[provider];
+        if (!cfg) return;
+
         const modelSelect = DomHelpers.getElement('model');
         if (!modelSelect) return;
 
-        // Cancel any pending request
-        const currentRequest = StateManager.getState('models.currentLoadRequest');
-        if (currentRequest) {
-            currentRequest.cancelled = true;
-        }
-
-        // Create new request tracker
-        const thisRequest = { cancelled: false };
+        const token = ++latestModelLoadToken;
+        const thisRequest = { token, provider };
         StateManager.setState('models.currentLoadRequest', thisRequest);
+        const isStale = () =>
+            token !== latestModelLoadToken || DomHelpers.getValue('llmProvider') !== provider;
 
-        modelSelect.innerHTML = '<option value="">Loading models...</option>';
+        const ctx = { provider, cfg, modelSelect, manager: this };
+
+        setPlaceholderOption(modelSelect, cfg.loadingKey);
         StatusManager.setChecking();
+        if (cfg.prepare) cfg.prepare(ctx);
 
         try {
-            const apiEndpoint = DomHelpers.getValue('apiEndpoint');
-            const data = await ApiClient.getModels('ollama', { apiEndpoint });
-
-            // Check if request was cancelled
-            if (thisRequest.cancelled) {
-                console.log('Model load request was cancelled');
+            // ApiKeyUtils returns '__USE_ENV__' when the key is configured in .env
+            const apiKey = cfg.apiKeyInput ? ApiKeyUtils.getValue(cfg.apiKeyInput) : undefined;
+            if (cfg.missingKeyMessage && !apiKey) {
+                MessageLogger.showMessage(t(cfg.missingKeyMessage), 'warning');
+                setPlaceholderOption(modelSelect, 'settings:search_models_enter_key_first');
+                StatusManager.setError(t('settings:status_no_api_key'));
                 return;
             }
 
-            // Verify provider hasn't changed
-            const currentProvider = DomHelpers.getValue('llmProvider');
-            if (currentProvider !== 'ollama') {
-                console.log('Provider changed during model load, ignoring Ollama response');
+            const data = await ApiClient.getModels(provider, cfg.requestOptions(ctx, apiKey));
+
+            if (isStale()) {
+                console.log(`[ProviderManager] Discarding stale ${provider} model list response`);
                 return;
             }
 
-            if (data.models && data.models.length > 0) {
-                // Success - stop auto-retry
-                this.stopOllamaAutoRetry();
-
-                MessageLogger.showMessage('', '');
-                const envModelApplied = populateModelSelect(data.models, data.default, 'ollama');
-                MessageLogger.addLog(`✅ ${data.count} LLM model(s) loaded. Default: ${data.default}`);
-
-                // If .env model was found and applied, lock it in
-                if (envModelApplied && data.default) {
-                    SettingsManager.markEnvModelApplied();
-                }
-
-                // Apply saved model preference if any (will be skipped if .env model was applied)
-                SettingsManager.applyPendingModelSelection();
-
-                ModelDetector.checkAndShowRecommendation();
-
-                // Update available models in state
-                StateManager.setState('models.availableModels', data.models);
-
-                // Update status to connected
-                StatusManager.setConnected('ollama', data.count);
+            if (cfg.onData) {
+                cfg.onData(ctx, data);
+            } else if (data.models && data.models.length > 0) {
+                if (cfg.beforeSuccess) cfg.beforeSuccess(ctx);
+                applyLoadedModels(ctx, data);
             } else {
-                // No models available - start auto-retry
-                const errorMessage = data.error || 'No LLM models available. Ensure Ollama is running and accessible.';
-
-                // Show message only after several retries
-                if (ollamaRetryCount >= OLLAMA_MAX_SILENT_RETRIES) {
-                    MessageLogger.showMessage(`⚠️ ${errorMessage}`, 'error');
-                    MessageLogger.addLog(`⚠️ No models available from Ollama at ${apiEndpoint} (auto-retrying every ${OLLAMA_RETRY_INTERVAL/1000}s...)`);
-                }
-
-                modelSelect.innerHTML = '<option value="">Waiting for Ollama...</option>';
-                StatusManager.setWaiting('Waiting for Ollama...');
-                this.startOllamaAutoRetry();
+                (cfg.onEmpty || handleEmptyResponse)(ctx, data);
             }
-
         } catch (error) {
-            if (!thisRequest.cancelled) {
-                // Connection error - start auto-retry
-                if (ollamaRetryCount >= OLLAMA_MAX_SILENT_RETRIES) {
-                    MessageLogger.showMessage(`⚠️ Waiting for Ollama to start...`, 'warning');
-                    MessageLogger.addLog(`⚠️ Ollama not accessible, auto-retrying every ${OLLAMA_RETRY_INTERVAL/1000}s...`);
-                }
-
-                modelSelect.innerHTML = '<option value="">Waiting for Ollama...</option>';
-                StatusManager.setDisconnected('Not accessible');
-                this.startOllamaAutoRetry();
+            if (isStale()) {
+                console.log(`[ProviderManager] Discarding stale ${provider} model list error`);
+                return;
             }
+            (cfg.onError || handleRequestError)(ctx, error);
         } finally {
             // Clear request tracker if it's still ours
             if (StateManager.getState('models.currentLoadRequest') === thisRequest) {
@@ -735,7 +875,7 @@ export const ProviderManager = {
             const currentProvider = DomHelpers.getValue('llmProvider');
             if (currentProvider === 'ollama') {
                 console.log(`Auto-retrying Ollama connection (attempt ${ollamaRetryCount})...`);
-                this.loadOllamaModels();
+                this.loadModels('ollama');
             }
         }, OLLAMA_RETRY_INTERVAL);
     },
@@ -749,408 +889,6 @@ export const ProviderManager = {
             ollamaRetryTimer = null;
         }
         ollamaRetryCount = 0;
-    },
-
-    /**
-     * Load Gemini models
-     */
-    async loadGeminiModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading Gemini models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            // Use ApiKeyUtils to get API key (returns '__USE_ENV__' if configured in .env)
-            const apiKey = ApiKeyUtils.getValue('geminiApiKey');
-            const data = await ApiClient.getModels('gemini', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-                const envModelApplied = populateModelSelect(data.models, data.default, 'gemini');
-                MessageLogger.addLog(`✅ ${data.count} Gemini model(s) loaded (excluding thinking models)`);
-
-                // If .env model was found and applied, lock it in
-                if (envModelApplied && data.default) {
-                    SettingsManager.markEnvModelApplied();
-                }
-
-                // Apply saved model preference if any (will be skipped if .env model was applied)
-                SettingsManager.applyPendingModelSelection();
-
-                ModelDetector.checkAndShowRecommendation();
-
-                // Update available models in state
-                StateManager.setState('models.availableModels', data.models);
-
-                // Update status to connected
-                StatusManager.setConnected('gemini', data.count);
-            } else {
-                const errorMessage = data.error || 'No Gemini models available.';
-                MessageLogger.showMessage(`⚠️ ${errorMessage}`, 'error');
-                modelSelect.innerHTML = '<option value="">No models available</option>';
-                MessageLogger.addLog(`⚠️ No Gemini models available`);
-                StatusManager.setError('No models');
-            }
-
-        } catch (error) {
-            MessageLogger.showMessage(`❌ Error fetching Gemini models: ${error.message}`, 'error');
-            MessageLogger.addLog(`❌ Failed to retrieve Gemini model list: ${error.message}`);
-            modelSelect.innerHTML = '<option value="">Error loading models</option>';
-            StatusManager.setError(error.message);
-        }
-    },
-
-    /**
-     * Load OpenAI-compatible models dynamically
-     * Always tries to fetch models dynamically from any OpenAI-compatible endpoint.
-     * Falls back to static list if dynamic fetch fails.
-     */
-    async loadOpenAIModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        const apiEndpoint = DomHelpers.getValue('openaiEndpoint') || 'https://api.openai.com/v1/chat/completions';
-
-        modelSelect.innerHTML = '<option value="">Loading models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            const apiKey = ApiKeyUtils.getValue('openaiApiKey');
-            const data = await ApiClient.getModels('openai', { apiKey, apiEndpoint });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-
-                // Format models for the dropdown
-                const formattedModels = data.models.map(m => ({
-                    value: m.id,
-                    label: m.name || m.id
-                }));
-
-                const envModelApplied = populateModelSelect(formattedModels, data.default, 'openai');
-                MessageLogger.addLog(`✅ ${data.count} model(s) loaded from OpenAI-compatible endpoint`);
-
-                if (envModelApplied && data.default) {
-                    SettingsManager.markEnvModelApplied();
-                }
-
-                SettingsManager.applyPendingModelSelection();
-                ModelDetector.checkAndShowRecommendation();
-
-                StateManager.setState('models.availableModels', formattedModels.map(m => m.value));
-                StatusManager.setConnected('openai', data.count);
-                return;
-            } else {
-                // No models returned from endpoint
-                const errorMsg = data.error || 'No models available from endpoint';
-                MessageLogger.showMessage(`⚠️ ${errorMsg}. Using fallback OpenAI models.`, 'warning');
-                MessageLogger.addLog(`⚠️ ${errorMsg}. Using fallback list.`);
-            }
-        } catch (error) {
-            MessageLogger.showMessage(`⚠️ Could not connect to endpoint. Using fallback OpenAI models.`, 'warning');
-            MessageLogger.addLog(`⚠️ Connection error: ${error.message}. Using fallback list.`);
-        }
-
-        // Fallback: use static OpenAI models list
-        populateModelSelect(OPENAI_MODELS, null, 'openai');
-        MessageLogger.addLog(`✅ OpenAI models loaded (common models)`);
-
-        SettingsManager.applyPendingModelSelection();
-        ModelDetector.checkAndShowRecommendation();
-
-        StateManager.setState('models.availableModels', OPENAI_MODELS.map(m => m.value));
-        StatusManager.setConnected('openai', OPENAI_MODELS.length);
-    },
-
-    /**
-     * Load OpenRouter models dynamically from API (text-only models, sorted by price)
-     */
-    async loadOpenRouterModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading OpenRouter models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            // Use ApiKeyUtils to get API key (returns '__USE_ENV__' if configured in .env)
-            const apiKey = ApiKeyUtils.getValue('openrouterApiKey');
-            const data = await ApiClient.getModels('openrouter', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-                const envModelApplied = populateModelSelect(data.models, data.default, 'openrouter');
-                MessageLogger.addLog(`✅ ${data.count} OpenRouter text models loaded (sorted by price, cheapest first)`);
-
-                // If .env model was found and applied, lock it in
-                if (envModelApplied && data.default) {
-                    SettingsManager.markEnvModelApplied();
-                }
-
-                // Apply saved model preference if any (will be skipped if .env model was applied)
-                SettingsManager.applyPendingModelSelection();
-
-                ModelDetector.checkAndShowRecommendation();
-
-                // Update available models in state
-                StateManager.setState('models.availableModels', data.models.map(m => m.id));
-
-                // Update status to connected
-                StatusManager.setConnected('openrouter', data.count);
-            } else {
-                // Use fallback list
-                const errorMessage = data.error || 'Could not load models from OpenRouter API';
-                MessageLogger.showMessage(`⚠️ ${errorMessage}. Using fallback list.`, 'warning');
-                populateModelSelect(OPENROUTER_FALLBACK_MODELS, 'anthropic/claude-sonnet-4', 'openrouter');
-                MessageLogger.addLog(`⚠️ Using fallback OpenRouter models list`);
-
-                // Update available models in state
-                StateManager.setState('models.availableModels', OPENROUTER_FALLBACK_MODELS.map(m => m.value));
-
-                // Still mark as connected since we have fallback models
-                StatusManager.setConnected('openrouter', OPENROUTER_FALLBACK_MODELS.length);
-            }
-
-        } catch (error) {
-            // Use fallback list on error
-            MessageLogger.showMessage(`⚠️ Error fetching OpenRouter models. Using fallback list.`, 'warning');
-            MessageLogger.addLog(`⚠️ OpenRouter API error: ${error.message}. Using fallback list.`);
-            populateModelSelect(OPENROUTER_FALLBACK_MODELS, 'anthropic/claude-sonnet-4', 'openrouter');
-
-            // Update available models in state
-            StateManager.setState('models.availableModels', OPENROUTER_FALLBACK_MODELS.map(m => m.value));
-
-            // Still mark as connected since we have fallback models
-            StatusManager.setConnected('openrouter', OPENROUTER_FALLBACK_MODELS.length);
-        }
-    },
-
-    /**
-     * Load Mistral models dynamically from API
-     */
-    async loadMistralModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading Mistral models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            // Use ApiKeyUtils to get API key (returns '__USE_ENV__' if configured in .env)
-            const apiKey = ApiKeyUtils.getValue('mistralApiKey');
-            if (!apiKey) {
-                MessageLogger.showMessage('⚠️ Mistral API key required', 'warning');
-                modelSelect.innerHTML = '<option value="">Enter API key first</option>';
-                StatusManager.setError('No API key');
-                return;
-            }
-
-            const data = await ApiClient.getModels('mistral', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-
-                // Format models for the dropdown
-                const formattedModels = data.models.map(m => ({
-                    value: m.id,
-                    label: m.name || m.id,
-                    context_length: m.context_length
-                }));
-
-                populateModelSelect(formattedModels, data.default, 'mistral');
-                MessageLogger.addLog(`✅ ${data.count} Mistral model(s) loaded`);
-
-                SettingsManager.applyPendingModelSelection();
-                ModelDetector.checkAndShowRecommendation();
-
-                StateManager.setState('models.availableModels', formattedModels.map(m => m.value));
-                StatusManager.setConnected('mistral', data.count);
-            } else {
-                const errorMessage = data.error || 'No Mistral models available';
-                MessageLogger.showMessage(`⚠️ ${errorMessage}`, 'error');
-                modelSelect.innerHTML = '<option value="">No models available</option>';
-                StatusManager.setError('No models');
-            }
-        } catch (error) {
-            MessageLogger.showMessage(`❌ Error: ${error.message}`, 'error');
-            modelSelect.innerHTML = '<option value="">Error loading models</option>';
-            StatusManager.setError(error.message);
-        }
-    },
-
-    /**
-     * Load DeepSeek models dynamically from API
-     */
-    async loadDeepSeekModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading DeepSeek models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            // Use ApiKeyUtils to get API key (returns '__USE_ENV__' if configured in .env)
-            const apiKey = ApiKeyUtils.getValue('deepseekApiKey');
-            if (!apiKey) {
-                MessageLogger.showMessage('DeepSeek API key required', 'warning');
-                modelSelect.innerHTML = '<option value="">Enter API key first</option>';
-                StatusManager.setError('No API key');
-                return;
-            }
-
-            const data = await ApiClient.getModels('deepseek', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-
-                // Format models for the dropdown
-                const formattedModels = data.models.map(m => ({
-                    value: m.id,
-                    label: m.name || m.id,
-                    context_length: m.context_length
-                }));
-
-                populateModelSelect(formattedModels, data.default, 'deepseek');
-                MessageLogger.addLog(`${data.count} DeepSeek model(s) loaded`);
-
-                SettingsManager.applyPendingModelSelection();
-                ModelDetector.checkAndShowRecommendation();
-
-                StateManager.setState('models.availableModels', formattedModels.map(m => m.value));
-                StatusManager.setConnected('deepseek', data.count);
-            } else {
-                // Use fallback list
-                const errorMessage = data.error || 'Could not load models from DeepSeek API';
-                MessageLogger.showMessage(`${errorMessage}. Using fallback list.`, 'warning');
-                populateModelSelect(DEEPSEEK_FALLBACK_MODELS, 'deepseek-chat', 'deepseek');
-                MessageLogger.addLog(`Using fallback DeepSeek models list`);
-
-                StateManager.setState('models.availableModels', DEEPSEEK_FALLBACK_MODELS.map(m => m.value));
-                StatusManager.setConnected('deepseek', DEEPSEEK_FALLBACK_MODELS.length);
-            }
-        } catch (error) {
-            // Use fallback list on error
-            MessageLogger.showMessage(`Error: ${error.message}. Using fallback list.`, 'warning');
-            MessageLogger.addLog(`DeepSeek API error: ${error.message}. Using fallback list.`);
-            populateModelSelect(DEEPSEEK_FALLBACK_MODELS, 'deepseek-chat', 'deepseek');
-
-            StateManager.setState('models.availableModels', DEEPSEEK_FALLBACK_MODELS.map(m => m.value));
-            StatusManager.setConnected('deepseek', DEEPSEEK_FALLBACK_MODELS.length);
-        }
-    },
-
-    /**
-     * Load NVIDIA NIM models dynamically from API
-     */
-    async loadNimModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading NIM models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            const apiKey = ApiKeyUtils.getValue('nimApiKey');
-            if (!apiKey) {
-                MessageLogger.showMessage('NVIDIA NIM API key required', 'warning');
-                modelSelect.innerHTML = '<option value="">Enter API key first</option>';
-                StatusManager.setError('No API key');
-                return;
-            }
-
-            const data = await ApiClient.getModels('nim', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-
-                const formattedModels = data.models.map(m => ({
-                    value: m.id,
-                    label: m.name || m.id,
-                    context_length: m.context_length
-                }));
-
-                populateModelSelect(formattedModels, data.default, 'nim');
-                MessageLogger.addLog(`${data.count} NIM model(s) loaded`);
-
-                SettingsManager.applyPendingModelSelection();
-                ModelDetector.checkAndShowRecommendation();
-
-                StateManager.setState('models.availableModels', formattedModels.map(m => m.value));
-                StatusManager.setConnected('nim', data.count);
-            } else {
-                const errorMessage = data.error || 'Could not load models from NIM API';
-                MessageLogger.showMessage(`${errorMessage}. Using fallback list.`, 'warning');
-                populateModelSelect(NIM_FALLBACK_MODELS, 'meta/llama-3.1-70b-instruct', 'nim');
-                MessageLogger.addLog(`Using fallback NIM models list`);
-
-                StateManager.setState('models.availableModels', NIM_FALLBACK_MODELS.map(m => m.value));
-                StatusManager.setConnected('nim', NIM_FALLBACK_MODELS.length);
-            }
-        } catch (error) {
-            MessageLogger.showMessage(`Error: ${error.message}. Using fallback list.`, 'warning');
-            MessageLogger.addLog(`NIM API error: ${error.message}. Using fallback list.`);
-            populateModelSelect(NIM_FALLBACK_MODELS, 'meta/llama-3.1-70b-instruct', 'nim');
-
-            StateManager.setState('models.availableModels', NIM_FALLBACK_MODELS.map(m => m.value));
-            StatusManager.setConnected('nim', NIM_FALLBACK_MODELS.length);
-        }
-    },
-
-    /**
-     * Load Poe models dynamically from API
-     */
-    async loadPoeModels() {
-        const modelSelect = DomHelpers.getElement('model');
-        if (!modelSelect) return;
-
-        modelSelect.innerHTML = '<option value="">Loading Poe models...</option>';
-        StatusManager.setChecking();
-
-        try {
-            // Use ApiKeyUtils to get API key (returns '__USE_ENV__' if configured in .env)
-            const apiKey = ApiKeyUtils.getValue('poeApiKey');
-            if (!apiKey) {
-                MessageLogger.showMessage('Poe API key required. Get your key at poe.com/api_key', 'warning');
-                modelSelect.innerHTML = '<option value="">Enter API key first</option>';
-                StatusManager.setError('No API key');
-                return;
-            }
-
-            const data = await ApiClient.getModels('poe', { apiKey });
-
-            if (data.models && data.models.length > 0) {
-                MessageLogger.showMessage('', '');
-
-                // Pass models directly (same format as OpenRouter)
-                populateModelSelect(data.models, data.default, 'poe');
-                MessageLogger.addLog(`${data.count} Poe model(s) loaded (sorted by provider)`);
-
-                SettingsManager.applyPendingModelSelection();
-                ModelDetector.checkAndShowRecommendation();
-
-                StateManager.setState('models.availableModels', data.models.map(m => m.id));
-                StatusManager.setConnected('poe', data.count);
-            } else {
-                // Use fallback list
-                const errorMessage = data.error || 'Could not load models from Poe API';
-                MessageLogger.showMessage(`${errorMessage}. Using fallback list.`, 'warning');
-                populateModelSelect(POE_FALLBACK_MODELS, 'Claude-Sonnet-4', 'poe');
-                MessageLogger.addLog(`Using fallback Poe models list`);
-
-                StateManager.setState('models.availableModels', POE_FALLBACK_MODELS.map(m => m.value));
-                StatusManager.setConnected('poe', POE_FALLBACK_MODELS.length);
-            }
-        } catch (error) {
-            // Use fallback list on error
-            MessageLogger.showMessage(`Error: ${error.message}. Using fallback list.`, 'warning');
-            MessageLogger.addLog(`Poe API error: ${error.message}. Using fallback list.`);
-            populateModelSelect(POE_FALLBACK_MODELS, 'Claude-Sonnet-4', 'poe');
-
-            StateManager.setState('models.availableModels', POE_FALLBACK_MODELS.map(m => m.value));
-            StatusManager.setConnected('poe', POE_FALLBACK_MODELS.length);
-        }
     },
 
     /**
@@ -1169,13 +907,4 @@ export const ProviderManager = {
         return StateManager.getState('ui.currentModel') || DomHelpers.getValue('model');
     },
 
-    /**
-     * Set current model
-     * @param {string} modelName - Model name to set
-     */
-    setCurrentModel(modelName) {
-        DomHelpers.setValue('model', modelName);
-        StateManager.setState('ui.currentModel', modelName);
-        ModelDetector.checkAndShowRecommendation();
-    }
 };

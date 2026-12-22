@@ -3,32 +3,36 @@ Centralized file type detection with content-based analysis.
 
 This module provides file type detection based on:
 1. File extension (fast path for known extensions)
-2. Magic bytes (for binary formats like EPUB, DOCX, ZIP)
+2. Magic bytes (for binary formats like EPUB, DOCX, PDF, ZIP)
 3. Content heuristics (for text-based formats like SRT, plain text)
 
-This allows translation of files with non-standard extensions (e.g., .log, .md, .text)
+This allows translation of files with non-standard extensions (e.g., .log, .text)
 by analyzing their actual content.
 """
 import os
 import re
 import zipfile
 from typing import Literal, Optional, Tuple
-from pathlib import Path
 
-FileType = Literal["txt", "epub", "srt", "docx"]
+FileType = Literal["txt", "md", "epub", "srt", "pgn", "docx", "pdf", "fb2"]
 
 # Known text file extensions that should be treated as plain text
 KNOWN_TEXT_EXTENSIONS = {
-    '.txt', '.text', '.log', '.md', '.markdown', '.rst', '.asc',
+    '.txt', '.text', '.log', '.rst', '.asc',
     '.cfg', '.ini', '.conf', '.csv', '.tsv', '.json', '.xml', '.html', '.htm',
     '.yaml', '.yml', '.toml', '.properties', '.env'
 }
 
 # Extensions with dedicated processors
 PROCESSOR_EXTENSIONS = {
+    '.md': 'md',
+    '.markdown': 'md',
     '.epub': 'epub',
     '.srt': 'srt',
-    '.docx': 'docx'
+    '.pgn': 'pgn',
+    '.docx': 'docx',
+    '.pdf': 'pdf',
+    '.fb2': 'fb2',
 }
 
 
@@ -43,7 +47,7 @@ def detect_file_type(file_path: str) -> FileType:
         file_path: Path to the file
 
     Returns:
-        File type as string ('txt', 'epub', 'srt', 'docx')
+        File type as string ('txt', 'md', 'epub', 'srt', 'pgn', 'docx', 'pdf', 'fb2')
 
     Raises:
         ValueError: If file type cannot be determined or is not supported
@@ -70,7 +74,7 @@ def detect_file_type(file_path: str) -> FileType:
     # Could not determine type
     raise ValueError(
         f"Cannot determine file type for: {ext}. "
-        f"Supported types: .txt, .epub, .srt, .docx, "
+        f"Supported types: .txt, .md, .epub, .srt, .pgn, .docx, .pdf, .fb2, "
         f"or plain text files with any extension."
     )
 
@@ -108,15 +112,18 @@ def _detect_binary_format(file_path: str) -> Optional[FileType]:
     """
     Detect binary file formats using magic bytes.
 
+    Recognizes ZIP-based formats (EPUB, DOCX) and PDF.
+
     Args:
         file_path: Path to the file
 
     Returns:
-        Detected file type or None
+        Detected file type ('epub', 'docx', 'pdf') or None
     """
     try:
         with open(file_path, 'rb') as f:
-            header = f.read(64)  # Read first 64 bytes for magic detection
+            # PDF allows junk bytes before the '%PDF-' header within the first 1024 bytes
+            header = f.read(1024)
 
         if len(header) < 4:
             return None
@@ -125,6 +132,10 @@ def _detect_binary_format(file_path: str) -> Optional[FileType]:
         # ZIP magic bytes: PK\x03\x04 or PK\x05\x06 (empty) or PK\x07\x08 (spanned)
         if header[:2] == b'PK':
             return _identify_zip_format(file_path)
+
+        # PDF: '%PDF-' marker within the first 1024 bytes
+        if b'%PDF-' in header:
+            return 'pdf'
 
         return None
 

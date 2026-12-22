@@ -11,18 +11,16 @@ Features:
     - Rate limiting with exponential backoff
 """
 
-from typing import Optional
-import httpx
-import asyncio
-import json
+import logging
+from typing import List, Optional, Union
 
-from src.config import REQUEST_TIMEOUT, MAX_TRANSLATION_ATTEMPTS
-from ..base import LLMProvider, LLMResponse
-from ..exceptions import ContextOverflowError, RateLimitError
-from ..utils.logging import LLMLogger
+from ..policy import RetryPolicy
+from .openai_chat import OpenAIChatProvider
+
+logger = logging.getLogger("llm.mistral")
 
 
-class MistralProvider(LLMProvider):
+class MistralProvider(OpenAIChatProvider):
     """
     Provider for Mistral AI API.
 
@@ -62,6 +60,10 @@ class MistralProvider(LLMProvider):
         "open-mixtral": 32000,
     }
 
+    DEFAULT_CONTEXT_LIMIT = 32000
+    DISPLAY_NAME = "Mistral"
+    STATUS_HINTS = {404: "model not found, check https://docs.mistral.ai/"}
+
     # Fallback models (sorted by capability)
     FALLBACK_MODELS = [
         "mistral-large-latest",
@@ -74,9 +76,13 @@ class MistralProvider(LLMProvider):
 
     def __init__(
         self,
-        api_key: str,
+        api_key: Union[str, List[str]],
         model: str = "mistral-large-latest",
-        api_endpoint: Optional[str] = None
+        api_endpoint: Optional[str] = None,
+        *,
+        retry_policy: Optional[RetryPolicy] = None,
+        temperature: Optional[float] = None,
+        log_callback=None,
     ):
         """
         Initialize the Mistral provider.
@@ -86,23 +92,10 @@ class MistralProvider(LLMProvider):
             model: Model identifier (default: mistral-large-latest)
             api_endpoint: Optional custom API endpoint
         """
-        super().__init__(model)
-        self.api_key = api_key
-        self.api_endpoint = api_endpoint or self.API_URL
-        self._llm_logger = LLMLogger("Mistral")
-
-    def _get_context_limit(self) -> int:
-        """
-        Determine context limit based on model name.
-
-        Returns:
-            Context limit in tokens
-        """
-        model_lower = self.model.lower()
-        for prefix, limit in self.MODEL_CONTEXT_SIZES.items():
-            if prefix in model_lower:
-                return limit
-        return 32000  # Default for unknown models
+        super().__init__(
+            api_key=api_key, model=model, api_endpoint=api_endpoint, provider_name="mistral",
+            retry_policy=retry_policy, temperature=temperature, log_callback=log_callback,
+        )
 
     async def get_available_models(self) -> list:
         """
@@ -161,7 +154,7 @@ class MistralProvider(LLMProvider):
             return filtered_models
 
         except Exception as e:
-            self._llm_logger.warning(f"Failed to fetch Mistral models: {e}")
+            logger.warning(f"Failed to fetch Mistral models: {e}")
             return self._get_fallback_models()
 
     def _get_fallback_models(self) -> list:
@@ -177,149 +170,4 @@ class MistralProvider(LLMProvider):
 
     def _get_context_limit_for_model(self, model_name: str) -> int:
         """Get context limit for a specific model name."""
-        model_lower = model_name.lower()
-        for prefix, limit in self.MODEL_CONTEXT_SIZES.items():
-            if prefix in model_lower:
-                return limit
-        return 32000
-
-    async def generate(
-        self,
-        prompt: str,
-        timeout: int = REQUEST_TIMEOUT,
-        system_prompt: Optional[str] = None
-    ) -> Optional[LLMResponse]:
-        """
-        Generate text using Mistral API.
-
-        Args:
-            prompt: The user prompt (content to translate)
-            timeout: Request timeout in seconds
-            system_prompt: Optional system prompt (role/instructions)
-
-        Returns:
-            LLMResponse with content and token usage info, or None if failed
-
-        Raises:
-            ContextOverflowError: If input exceeds model's context window
-        """
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-        }
-
-        # Build messages array
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": 0.3,
-            "stream": False
-        }
-
-        client = await self._get_client()
-        for attempt in range(MAX_TRANSLATION_ATTEMPTS):
-            try:
-                response = await client.post(
-                    self.api_endpoint,
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout
-                )
-
-                # Handle specific error codes
-                if response.status_code == 401:
-                    raise ValueError("Invalid Mistral API key")
-
-                if self._is_rate_limited(response.status_code):
-                    wait_time = self._get_retry_wait(attempt, dict(response.headers))
-                    self._llm_logger.rate_limit(attempt, MAX_TRANSLATION_ATTEMPTS, wait_time)
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(wait_time)
-                        continue
-                    raise RateLimitError(
-                        f"Mistral rate limit exceeded after {MAX_TRANSLATION_ATTEMPTS} attempts",
-                        retry_after=wait_time,
-                        provider="mistral"
-                    )
-
-                response.raise_for_status()
-                result = response.json()
-
-                if "choices" not in result or len(result["choices"]) == 0:
-                    self._llm_logger.warning(f"Unexpected response format: {result}")
-                    return None
-
-                response_text = result["choices"][0].get("message", {}).get("content", "")
-
-                # Extract token usage
-                usage = result.get("usage", {})
-                prompt_tokens = usage.get("prompt_tokens", 0)
-                completion_tokens = usage.get("completion_tokens", 0)
-
-                self._llm_logger.info(f"Mistral: {prompt_tokens}+{completion_tokens} tokens")
-
-                return LLMResponse(
-                    content=response_text,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    context_used=prompt_tokens + completion_tokens,
-                    context_limit=self._get_context_limit(),
-                    was_truncated=False
-                )
-
-            except httpx.TimeoutException as e:
-                self._llm_logger.timeout(attempt, MAX_TRANSLATION_ATTEMPTS)
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except httpx.HTTPStatusError as e:
-                error_body = ""
-                error_message = str(e)
-                if hasattr(e, 'response') and hasattr(e.response, 'text'):
-                    error_body = e.response.text[:500]
-                    error_message = f"{e} - {error_body}"
-
-                # Handle specific error codes
-                if e.response.status_code == 404:
-                    self._llm_logger.error(f"Model '{self.model}' not found!")
-                    self._llm_logger.warning("   Check available models at https://docs.mistral.ai/")
-                elif e.response.status_code == 401:
-                    self._llm_logger.error("Invalid API key!")
-                elif e.response.status_code == 402:
-                    self._llm_logger.error("Insufficient credits!")
-                else:
-                    self._llm_logger.http_error(attempt, MAX_TRANSLATION_ATTEMPTS, e.response.status_code, str(e))
-                    self._llm_logger.warning(f"   Response details: Status {e.response.status_code}, Body: {error_body}...")
-
-                # Detect context overflow errors
-                if self._is_context_overflow(error_message):
-                    raise ContextOverflowError(f"Mistral context overflow: {error_message}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except json.JSONDecodeError as e:
-                self._llm_logger.warning(f"JSON decode error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except Exception as e:
-                self._llm_logger.warning(f"Unknown error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-        return None
+        return self._context_limit_for(model_name)

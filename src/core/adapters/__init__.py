@@ -2,14 +2,9 @@
 Adapter pattern implementation for generic file translation.
 
 This module provides a unified interface for translating different file formats
-(TXT, SRT, EPUB, PDF) using the adapter pattern. Each format implements the
-FormatAdapter interface to handle format-specific operations.
-
-New in Phase 5: Comprehensive error handling system with:
-- Custom exception hierarchy
-- Retry logic with exponential backoff
-- Error recovery strategies
-- Comprehensive logging
+(TXT, SRT, PGN) using the adapter pattern. Each format implements the
+FormatAdapter interface to handle format-specific operations. EPUB, DOCX and
+PDF are routed by translate_file() to their dedicated pipelines.
 """
 
 from .translation_unit import TranslationUnit
@@ -17,34 +12,23 @@ from .format_adapter import FormatAdapter
 from .generic_translator import GenericTranslator
 from .txt_adapter import TxtAdapter
 from .srt_adapter import SrtAdapter
-from .epub_adapter import EpubAdapter
+from .pgn_adapter import PgnAdapter
+from .markdown_adapter import MarkdownAdapter
 
-# Unified translation entry point (Phase 6)
-from .translate_file import translate_file, get_file_type_from_path, build_translated_output
+# Unified translation entry point
+from .translate_file import translate_file, get_file_type_from_path
 
-# Error handling system (Phase 5)
+# Refine-only entry point
+from .refine_file import refine_file
+
+# Term-fix entry point (correct terms in an already-translated file)
+from .term_fix_file import term_fix_file, scan_file
+
 from .exceptions import (
     TranslationError,
-    AdapterError,
-    AdapterInitializationError,
-    AdapterPreparationError,
-    AdapterReconstructionError,
-    TranslationUnitError,
-    UnitTranslationError,
-    LLMError,
-    ContextOverflowError,
-    RepetitionLoopError,
-    LLMConnectionError,
-    LLMRateLimitError,
-    CheckpointError,
     FileFormatError,
     UnsupportedFormatError,
-    RetryExhaustedError,
 )
-from .retry_manager import RetryManager, RetryConfig, RetryStrategy, with_retry
-from .error_recovery import ErrorRecoveryManager, RecoveryResult, ContentSplitter, GracefulDegradation
-from .error_logger import ErrorLogger, ErrorLoggerContext, ErrorSeverity, ErrorRecord
-from .error_handler import ErrorHandler, with_error_handling
 
 __all__ = [
     # Core adapter components
@@ -53,50 +37,22 @@ __all__ = [
     'GenericTranslator',
     'TxtAdapter',
     'SrtAdapter',
-    'EpubAdapter',
+    'PgnAdapter',
+    'MarkdownAdapter',
 
-    # Unified translation entry point (Phase 6)
+    # Unified translation entry point
     'translate_file',
     'get_file_type_from_path',
-    'build_translated_output',
 
-    # Error handling - Exceptions
+    # Refine-only entry point
+    'refine_file',
+
+    # Term-fix entry point
+    'term_fix_file',
+    'scan_file',
+
+    # Exceptions
     'TranslationError',
-    'AdapterError',
-    'AdapterInitializationError',
-    'AdapterPreparationError',
-    'AdapterReconstructionError',
-    'TranslationUnitError',
-    'UnitTranslationError',
-    'LLMError',
-    'ContextOverflowError',
-    'RepetitionLoopError',
-    'LLMConnectionError',
-    'LLMRateLimitError',
-    'CheckpointError',
     'FileFormatError',
     'UnsupportedFormatError',
-    'RetryExhaustedError',
-
-    # Error handling - Retry
-    'RetryManager',
-    'RetryConfig',
-    'RetryStrategy',
-    'with_retry',
-
-    # Error handling - Recovery
-    'ErrorRecoveryManager',
-    'RecoveryResult',
-    'ContentSplitter',
-    'GracefulDegradation',
-
-    # Error handling - Logging
-    'ErrorLogger',
-    'ErrorLoggerContext',
-    'ErrorSeverity',
-    'ErrorRecord',
-
-    # Error handling - Unified handler
-    'ErrorHandler',
-    'with_error_handling',
 ]

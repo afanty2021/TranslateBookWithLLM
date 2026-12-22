@@ -7,8 +7,8 @@
 
 import { StateManager } from '../core/state-manager.js';
 import { ApiClient } from '../core/api-client.js';
-import { WebSocketManager } from '../core/websocket-manager.js';
 import { MessageLogger } from '../ui/message-logger.js';
+import { t } from '../i18n/i18n.js';
 
 // Storage configuration with versioning
 const STORAGE_VERSION = 1;
@@ -17,6 +17,21 @@ const TRANSLATION_STATE_STORAGE_KEY = `tbl_translation_state_v${STORAGE_VERSION}
 
 export const LifecycleManager = {
     /**
+     * Handlers invoked when a visibility/interval consistency check finds the
+     * server and the UI disagree. Injected from index.js so this module does not
+     * import the tracker (translation-tracker.js already imports this module).
+     * @type {{onTerminalStatus: (data: object) => void, onJobMissing: () => void} | null}
+     */
+    _desyncHandlers: null,
+
+    /**
+     * @param {{onTerminalStatus: (data: object) => void, onJobMissing: () => void}} handlers
+     */
+    setDesyncHandlers(handlers) {
+        this._desyncHandlers = handlers;
+    },
+
+    /**
      * Initialize lifecycle manager
      */
     initialize() {
@@ -24,8 +39,10 @@ export const LifecycleManager = {
         this.cleanupOldStorageVersions();
 
         this.setupPageLoadHandler();
-        this.setupBeforeUnloadHandler();
-        this.setupPageHideHandler();
+        // No pagehide/unload handler on purpose: a job belongs to the server,
+        // not to the tab. Closing, reloading or backgrounding the page must
+        // leave it running (issue #349); restoreActiveTranslation picks it up
+        // again on the next load.
         this.setupVisibilityChangeHandler();
         this.startStateConsistencyCheck();
     },
@@ -71,20 +88,20 @@ export const LifecycleManager = {
         window.addEventListener('load', async () => {
             try {
                 const healthData = await ApiClient.healthCheck();
-                MessageLogger.addLog('Server health check OK.');
+                MessageLogger.addLog(t('common:server_health_ok'));
 
                 if (healthData.supported_formats) {
-                    MessageLogger.addLog(`Supported file formats: ${healthData.supported_formats.join(', ')}`);
+                    MessageLogger.addLog(t('common:supported_formats', { formats: healthData.supported_formats.join(', ') }));
                 }
-
-                this.initializeConnection();
+                // The WebSocket is opened once by index.js, right after its
+                // handlers are wired; connecting here as well was redundant.
 
             } catch (error) {
                 MessageLogger.showMessage(
-                    `⚠️ Server unavailable at ${ApiClient.API_BASE_URL}. Ensure Python server is running. ${error.message}`,
+                    t('common:server_unavailable', { url: ApiClient.getBaseUrl(), error: error.message }),
                     'error'
                 );
-                MessageLogger.addLog(`❌ Failed to connect to server or load config: ${error.message}`);
+                MessageLogger.addLog(t('common:server_connect_failed_log', { error: error.message }));
             }
         });
     },
@@ -120,7 +137,7 @@ export const LifecycleManager = {
             const lastSessionId = localStorage.getItem(SERVER_SESSION_KEY);
 
             if (lastSessionId && lastSessionId !== String(serverSessionId)) {
-                MessageLogger.addLog('⚠️ Server restart detected. Clearing active translation state.');
+                MessageLogger.addLog(t('common:server_restart_detected'));
 
                 localStorage.removeItem(TRANSLATION_STATE_STORAGE_KEY);
 
@@ -138,7 +155,7 @@ export const LifecycleManager = {
                     if (interruptBtn) interruptBtn.style.display = 'none';
                     if (translateBtn) {
                         translateBtn.disabled = false;
-                        translateBtn.innerHTML = '▶️ Start Translation Batch';
+                        translateBtn.innerHTML = t('translation:start_batch_with_icon');
                     }
                 } catch (uiError) {
                     console.warn('Could not reset UI elements:', uiError);
@@ -155,49 +172,11 @@ export const LifecycleManager = {
 
         } catch (error) {
             console.error('Error checking server restart:', error);
-            MessageLogger.addLog('⚠️ Could not verify server session state');
+            MessageLogger.addLog(t('common:server_session_check_failed'));
             return false;
         }
     },
 
-    /**
-     * Initialize WebSocket connection
-     */
-    initializeConnection() {
-        if (typeof WebSocketManager !== 'undefined') {
-            WebSocketManager.connect();
-        } else {
-            console.warn('WebSocketManager not available');
-        }
-    },
-
-    setupBeforeUnloadHandler() {
-    },
-
-    setupPageHideHandler() {
-        window.addEventListener('pagehide', (e) => {
-            const isBatchActive = StateManager.getState('translation.isBatchActive');
-            const currentJob = StateManager.getState('translation.currentJob');
-
-            if (isBatchActive && currentJob && currentJob.translationId) {
-                const interruptUrl = `${ApiClient.API_BASE_URL}/api/translation/${currentJob.translationId}/interrupt`;
-
-                if (navigator.sendBeacon) {
-                    const blob = new Blob(['{}'], { type: 'application/json' });
-                    navigator.sendBeacon(interruptUrl, blob);
-                } else {
-                    try {
-                        const xhr = new XMLHttpRequest();
-                        xhr.open('POST', interruptUrl, false);
-                        xhr.setRequestHeader('Content-Type', 'application/json');
-                        xhr.send('{}');
-                    } catch (error) {
-                        console.error('Error interrupting translation on page close:', error);
-                    }
-                }
-            }
-        });
-    },
 
     setupVisibilityChangeHandler() {
         document.addEventListener('visibilitychange', () => {
@@ -221,22 +200,20 @@ export const LifecycleManager = {
             const data = await ApiClient.getTranslationStatus(tidToCheck);
             const serverStatus = data.status;
 
-            if (serverStatus === 'completed' || serverStatus === 'error' || serverStatus === 'interrupted') {
-                MessageLogger.addLog(`🔄 Detected state desync: job ${serverStatus} on server but UI still active. Syncing...`);
+            if (serverStatus === 'completed' || serverStatus === 'error' || serverStatus === 'interrupted' || serverStatus === 'rate_limited' || serverStatus === 'partial') {
+                MessageLogger.addLog(t('common:state_desync_syncing', { status: serverStatus }));
 
-                window.dispatchEvent(new CustomEvent('translationUpdate', {
-                    detail: {
-                        translation_id: tidToCheck,
-                        status: serverStatus,
-                        result: data.result_preview || `[${serverStatus}]`,
-                        error: data.error
-                    }
-                }));
+                this._desyncHandlers?.onTerminalStatus({
+                    translation_id: tidToCheck,
+                    status: serverStatus,
+                    result: data.result_preview || `[${serverStatus}]`,
+                    error: data.error,
+                });
             }
         } catch (error) {
-            if (error.message && error.message.includes('404')) {
-                MessageLogger.addLog(`⚠️ Translation job no longer exists on server. Resetting UI.`);
-                window.dispatchEvent(new CustomEvent('resetUIToIdle'));
+            if (error.status === 404) {
+                MessageLogger.addLog(t('common:translation_job_missing'));
+                this._desyncHandlers?.onJobMissing();
             } else {
                 console.error('Error checking state consistency:', error);
             }

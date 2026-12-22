@@ -4,16 +4,41 @@
  * Handles saving/loading user preferences via:
  * 1. localStorage for quick preferences (last model, provider, languages)
  * 2. Server API for sensitive data (API keys saved to .env)
+ * 3. Server API (`/api/preferences`) for the small subset of purely local
+ *    preferences that must follow the user across devices (SYNCED_PREF_KEYS).
+ *    The server wins at page load, later changes are pushed after the auto-save
+ *    debounce, and localStorage keeps acting as an offline cache. Provider,
+ *    model, endpoints, API keys and the output filename pattern are NOT synced:
+ *    they stay governed by .env so a single owner remains.
  */
 
 import { ApiClient } from './api-client.js';
 import { DomHelpers } from '../ui/dom-helpers.js';
 import { MessageLogger } from '../ui/message-logger.js';
+import { t } from '../i18n/i18n.js';
 
 // Storage configuration with versioning
 const STORAGE_VERSION = 1;
 const STORAGE_KEY_PREFIX = 'tbl_user_preferences';
 const STORAGE_KEY = `${STORAGE_KEY_PREFIX}_v${STORAGE_VERSION}`;
+
+/**
+ * Preference keys mirrored to the server so they follow the user across devices.
+ *
+ * This list is also a security whitelist: it must never be widened to provider,
+ * model, endpoint or API key fields — those belong to .env and are never sent
+ * to `/api/preferences`.
+ */
+const SYNCED_PREF_KEYS = [
+    'lastSourceLanguage',
+    'lastTargetLanguage',
+    'ttsEnabled',
+    'textCleanup',
+    'bilingualMode',
+    'plainTextMode',
+    'plainTextKeepEmphasis',
+    'customInstructionFile'
+];
 
 /**
  * Validate user preferences structure
@@ -29,7 +54,6 @@ function validatePreferences(data) {
     // Validate types for known fields (non-exhaustive, just critical ones)
     if ('ttsEnabled' in data && typeof data.ttsEnabled !== 'boolean') return false;
     if ('textCleanup' in data && typeof data.textCleanup !== 'boolean') return false;
-    if ('refineTranslation' in data && typeof data.refineTranslation !== 'boolean') return false;
 
     return true;
 }
@@ -51,39 +75,6 @@ const AUTO_SAVE_DELAY = 1000; // 1 second debounce
  */
 let isInitializing = true;
 
-/**
- * Settings that are saved to localStorage (non-sensitive)
- */
-const LOCAL_SETTINGS = [
-    'lastProvider',
-    'lastModel',
-    'lastSourceLanguage',
-    'lastTargetLanguage',
-    'lastApiEndpoint',
-    'lastOpenaiEndpoint',
-    'outputFilenamePattern',
-    'ttsEnabled',
-    'textCleanup',
-    'refineTranslation',
-    'bilingualMode',
-    'customInstructionFile',
-    'apiEndpointCustomized',  // Track if user manually changed endpoint
-    'openaiEndpointCustomized'
-];
-
-/**
- * Settings that are saved to .env via API (sensitive)
- */
-const ENV_SETTINGS_MAP = {
-    'geminiApiKey': 'GEMINI_API_KEY',
-    'openaiApiKey': 'OPENAI_API_KEY',
-    'openrouterApiKey': 'OPENROUTER_API_KEY',
-    'mistralApiKey': 'MISTRAL_API_KEY',
-    'deepseekApiKey': 'DEEPSEEK_API_KEY',
-    'poeApiKey': 'POE_API_KEY',
-    'nimApiKey': 'NIM_API_KEY'
-};
-
 export const SettingsManager = {
     /**
      * Initialize settings manager - load saved preferences and setup auto-save
@@ -94,10 +85,29 @@ export const SettingsManager = {
 
         this.loadLocalPreferences();
 
+        // Pull the server-synced subset (fire and forget: a slow or unreachable
+        // server must never block UI initialization).
+        this._syncPreferencesFromServer();
+
+        // "Keep italics" is a sub-option of Plain Text Mode: only usable while it is on
+        const plainTextModeCheckbox = DomHelpers.getElement('plainTextMode');
+        if (plainTextModeCheckbox) {
+            plainTextModeCheckbox.addEventListener('change', () => this.updatePlainTextSubOptions());
+        }
+        this.updatePlainTextSubOptions();
+
         // Listen for custom instructions loaded event
         window.addEventListener('customInstructionsLoaded', () => {
             this.applyPendingCustomInstructionSelection();
         });
+
+        // An explicit user choice wins over a saved value still waiting for the list
+        const customInstructionSelect = DomHelpers.getElement('customInstructionSelect');
+        if (customInstructionSelect) {
+            customInstructionSelect.addEventListener('change', () => {
+                delete window.__pendingCustomInstructionSelection;
+            });
+        }
 
         // Setup auto-save listeners after a short delay to avoid triggering during initial load
         setTimeout(() => {
@@ -146,44 +156,74 @@ export const SettingsManager = {
      * @private
      */
     _setupAutoSaveListeners() {
-        // Elements that trigger auto-save
-        const autoSaveElements = [
-            // Provider and model
-            { id: 'llmProvider', event: 'change' },
-            { id: 'model', event: 'change' },
-            // API endpoints
-            { id: 'apiEndpoint', event: 'change' },
-            { id: 'openaiEndpoint', event: 'change' },
-            // Output filename pattern
-            { id: 'outputFilenamePattern', event: 'change' },
-            // API keys (save to .env)
-            { id: 'geminiApiKey', event: 'change' },
-            { id: 'openaiApiKey', event: 'change' },
-            { id: 'openrouterApiKey', event: 'change' },
-            { id: 'mistralApiKey', event: 'change' },
-            { id: 'deepseekApiKey', event: 'change' },
-            { id: 'poeApiKey', event: 'change' },
-            { id: 'nimApiKey', event: 'change' },
-            // Languages
+        // Auto-save targets localStorage only. Fields that persist to .env
+        // (provider, model, endpoints, API keys, naming convention) are saved
+        // exclusively via the explicit "Save Settings to .env" button.
+        const localAutoSaveElements = [
             { id: 'sourceLang', event: 'change' },
             { id: 'targetLang', event: 'change' },
             { id: 'customSourceLang', event: 'change' },
             { id: 'customTargetLang', event: 'change' },
-            // Checkboxes
             { id: 'ttsEnabled', event: 'change' },
             { id: 'textCleanup', event: 'change' },
-            { id: 'refineTranslation', event: 'change' },
             { id: 'bilingualMode', event: 'change' },
+            { id: 'plainTextMode', event: 'change' },
+            { id: 'plainTextKeepEmphasis', event: 'change' },
             { id: 'customInstructionSelect', event: 'change' }
         ];
 
-        autoSaveElements.forEach(({ id, event }) => {
+        localAutoSaveElements.forEach(({ id, event }) => {
             const element = DomHelpers.getElement(id);
             if (element) {
                 element.addEventListener(event, () => this._triggerAutoSave());
             }
         });
 
+        // Dirty-tracking for .env fields: any change marks the Save button as
+        // having pending changes; saveAllSettings(true) clears it on success.
+        const envDirtyElements = [
+            { id: 'llmProvider', event: 'change' },
+            { id: 'model', event: 'change' },
+            { id: 'apiEndpoint', event: 'input' },
+            { id: 'openaiEndpoint', event: 'input' },
+            { id: 'outputFilenamePattern', event: 'input' },
+            { id: 'geminiApiKey', event: 'input' },
+            { id: 'openaiApiKey', event: 'input' },
+            { id: 'openrouterApiKey', event: 'input' },
+            { id: 'mistralApiKey', event: 'input' },
+            { id: 'deepseekApiKey', event: 'input' },
+            { id: 'poeApiKey', event: 'input' },
+            { id: 'nimApiKey', event: 'input' },
+            { id: 'disableAutoPause', event: 'change' },
+            { id: 'failureReport', event: 'change' },
+            { id: 'parallelWorkers', event: 'input' },
+            { id: 'maxTokensPerChunk', event: 'input' },
+            { id: 'reasoningEffort', event: 'change' }
+        ];
+
+        envDirtyElements.forEach(({ id, event }) => {
+            const element = DomHelpers.getElement(id);
+            if (element) {
+                element.addEventListener(event, () => this._markEnvDirty());
+            }
+        });
+    },
+
+    /**
+     * Enable the .env Save button — there are pending unsaved changes
+     */
+    _markEnvDirty() {
+        if (isInitializing) return;
+        const btn = DomHelpers.getElement('saveSettingsBtn');
+        if (btn) btn.disabled = false;
+    },
+
+    /**
+     * Disable the .env Save button — nothing to save
+     */
+    _clearEnvDirty() {
+        const btn = DomHelpers.getElement('saveSettingsBtn');
+        if (btn) btn.disabled = true;
     },
 
     /**
@@ -210,7 +250,7 @@ export const SettingsManager = {
      */
     async _performAutoSave() {
         try {
-            await this.saveAllSettings(true);
+            await this.saveAllSettings(false);
         } catch {
             // Auto-save failed silently
         }
@@ -246,7 +286,7 @@ export const SettingsManager = {
             return parsed;
         } catch (error) {
             console.error('Failed to load preferences from localStorage:', error);
-            MessageLogger.addLog('⚠️ Could not load saved preferences');
+            MessageLogger.addLog(t('translation:preferences_load_failed_log'));
             return {};
         }
     },
@@ -271,9 +311,9 @@ export const SettingsManager = {
 
             // Check if it's a quota exceeded error
             if (error.name === 'QuotaExceededError') {
-                MessageLogger.addLog('⚠️ Browser storage full, could not save preferences');
+                MessageLogger.addLog(t('translation:preferences_save_quota'));
             } else {
-                MessageLogger.addLog('⚠️ Failed to save preferences');
+                MessageLogger.addLog(t('translation:preferences_save_failed_log'));
             }
         }
     },
@@ -345,36 +385,164 @@ export const SettingsManager = {
                 cleanupCheckbox.checked = prefs.textCleanup;
             }
         }
-        if (prefs.refineTranslation !== undefined) {
-            const refineCheckbox = DomHelpers.getElement('refineTranslation');
-            if (refineCheckbox) {
-                refineCheckbox.checked = prefs.refineTranslation;
-            }
-        }
         if (prefs.bilingualMode !== undefined) {
             const bilingualCheckbox = DomHelpers.getElement('bilingualMode');
             if (bilingualCheckbox) {
                 bilingualCheckbox.checked = prefs.bilingualMode;
             }
         }
+        if (prefs.plainTextMode !== undefined) {
+            const plainTextCheckbox = DomHelpers.getElement('plainTextMode');
+            if (plainTextCheckbox) {
+                plainTextCheckbox.checked = prefs.plainTextMode;
+            }
+        }
+        if (prefs.plainTextKeepEmphasis !== undefined) {
+            const keepEmphasisCheckbox = DomHelpers.getElement('plainTextKeepEmphasis');
+            if (keepEmphasisCheckbox) {
+                keepEmphasisCheckbox.checked = prefs.plainTextKeepEmphasis;
+            }
+        }
+        this.updatePlainTextSubOptions();
+        // Note: disableAutoPause is now loaded from .env via /api/config in FormManager,
+        // not from localStorage.
 
         // Store custom instruction file for later application (after loadCustomInstructions completes)
         if (prefs.customInstructionFile) {
             window.__pendingCustomInstructionSelection = prefs.customInstructionFile;
         }
+    },
 
-        // Keep Prompt Options section open if any option is active
-        const hasAnyPromptOption = prefs.textCleanup || prefs.refineTranslation || prefs.bilingualMode || prefs.customInstructionFile;
-        if (hasAnyPromptOption) {
-            const promptOptionsSection = DomHelpers.getElement('promptOptionsSection');
-            const promptOptionsIcon = DomHelpers.getElement('promptOptionsIcon');
-            if (promptOptionsSection) {
-                promptOptionsSection.classList.remove('hidden');
+    /**
+     * Keep only the preference keys that are mirrored to the server
+     * @param {Object} prefs - Any preferences object
+     * @returns {Object} Subset limited to SYNCED_PREF_KEYS with defined values
+     * @private
+     */
+    _pickSynced(prefs) {
+        const picked = {};
+        if (!prefs || typeof prefs !== 'object') return picked;
+
+        SYNCED_PREF_KEYS.forEach((key) => {
+            if (prefs[key] !== undefined) {
+                picked[key] = prefs[key];
             }
-            if (promptOptionsIcon) {
-                promptOptionsIcon.style.transform = 'rotate(180deg)';
-            }
+        });
+
+        return picked;
+    },
+
+    /**
+     * Pull the shared preferences from the server and apply them (server wins
+     * at page load). When the server has nothing yet, the local subset is
+     * pushed once so an existing install migrates silently.
+     * @private
+     */
+    async _syncPreferencesFromServer() {
+        let server;
+        try {
+            server = await ApiClient.getPreferences();
+        } catch {
+            // Offline or server error: localStorage remains the source of truth
+            return;
         }
+
+        const synced = this._pickSynced(server);
+
+        if (Object.keys(synced).length === 0) {
+            const local = this._pickSynced(this.getLocalPreferences());
+            if (Object.keys(local).length > 0) {
+                this._pushSyncedPreferences(local);
+            }
+            return;
+        }
+
+        // Refresh the offline cache (saveLocalPreferences merges, so the
+        // non-synced local keys survive) then apply to the form.
+        this.saveLocalPreferences(synced);
+        this._applySyncedPreferences(synced);
+    },
+
+    /**
+     * Apply the server-synced subset to the form without side effects
+     *
+     * Auto-save is suspended for the duration and no `change` event is
+     * dispatched, so applying server values cannot echo back a PUT nor trigger
+     * a model reload.
+     * @param {Object} prefs - Synced preferences subset
+     * @private
+     */
+    _applySyncedPreferences(prefs) {
+        const wasInit = isInitializing;
+        isInitializing = true;
+
+        try {
+            if (prefs.lastSourceLanguage) {
+                this._setLanguage('sourceLang', 'customSourceLang', prefs.lastSourceLanguage);
+            }
+            if (prefs.lastTargetLanguage) {
+                this._setLanguage('targetLang', 'customTargetLang', prefs.lastTargetLanguage);
+            }
+
+            if (prefs.ttsEnabled !== undefined) {
+                const ttsEnabledCheckbox = DomHelpers.getElement('ttsEnabled');
+                if (ttsEnabledCheckbox) {
+                    ttsEnabledCheckbox.checked = prefs.ttsEnabled;
+                    // Show/hide the TTS options panel based on checkbox state
+                    const ttsOptions = DomHelpers.getElement('ttsOptions');
+                    if (ttsOptions) {
+                        ttsOptions.style.display = prefs.ttsEnabled ? 'block' : 'none';
+                    }
+                }
+            }
+            if (prefs.textCleanup !== undefined) {
+                const cleanupCheckbox = DomHelpers.getElement('textCleanup');
+                if (cleanupCheckbox) {
+                    cleanupCheckbox.checked = prefs.textCleanup;
+                }
+            }
+            if (prefs.bilingualMode !== undefined) {
+                const bilingualCheckbox = DomHelpers.getElement('bilingualMode');
+                if (bilingualCheckbox) {
+                    bilingualCheckbox.checked = prefs.bilingualMode;
+                }
+            }
+            if (prefs.plainTextMode !== undefined) {
+                const plainTextCheckbox = DomHelpers.getElement('plainTextMode');
+                if (plainTextCheckbox) {
+                    plainTextCheckbox.checked = prefs.plainTextMode;
+                }
+            }
+            if (prefs.plainTextKeepEmphasis !== undefined) {
+                const keepEmphasisCheckbox = DomHelpers.getElement('plainTextKeepEmphasis');
+                if (keepEmphasisCheckbox) {
+                    keepEmphasisCheckbox.checked = prefs.plainTextKeepEmphasis;
+                }
+            }
+            this.updatePlainTextSubOptions();
+
+            if (prefs.customInstructionFile) {
+                // Stays pending until the instruction list has loaded; the
+                // 'customInstructionsLoaded' listener applies it then.
+                window.__pendingCustomInstructionSelection = prefs.customInstructionFile;
+                this.applyPendingCustomInstructionSelection();
+            }
+        } finally {
+            isInitializing = wasInit;
+        }
+    },
+
+    /**
+     * Push the synced subset to the server (fire and forget)
+     *
+     * PUT is a full replacement, so the complete subset is always sent.
+     * @param {Object} prefs - Preferences to mirror (filtered by _pickSynced)
+     * @private
+     */
+    _pushSyncedPreferences(prefs) {
+        ApiClient.savePreferences(this._pickSynced(prefs)).catch(() => {
+            // Best effort: the local cache already holds the value
+        });
     },
 
     /**
@@ -412,13 +580,35 @@ export const SettingsManager = {
     },
 
     /**
-     * Save current form state to local preferences
+     * Enable the "Keep italics" sub-option only while Plain Text Mode is checked.
+     * Its own checked state is kept so the choice survives toggling the parent;
+     * the batch controller ignores it while the parent is off.
      */
-    saveCurrentState() {
+    updatePlainTextSubOptions() {
+        const plainTextCheckbox = DomHelpers.getElement('plainTextMode');
+        const keepEmphasisCheckbox = DomHelpers.getElement('plainTextKeepEmphasis');
+        if (!keepEmphasisCheckbox) return;
+
+        const enabled = !!(plainTextCheckbox && plainTextCheckbox.checked);
+        keepEmphasisCheckbox.disabled = !enabled;
+        const item = DomHelpers.getElement('plainTextKeepEmphasisItem');
+        if (item) {
+            item.classList.toggle('option-item--disabled', !enabled);
+        }
+    },
+
+    /**
+     * Save current form state to local preferences
+     * @param {Object} [options] - Options
+     * @param {boolean} [options.remote=true] - Also mirror the synced subset to
+     *   the server. Disabled on `beforeunload`, where a fetch is unreliable.
+     */
+    saveCurrentState({ remote = true } = {}) {
         const ttsEnabledCheckbox = DomHelpers.getElement('ttsEnabled');
         const textCleanupCheckbox = DomHelpers.getElement('textCleanup');
-        const refineTranslationCheckbox = DomHelpers.getElement('refineTranslation');
         const bilingualModeCheckbox = DomHelpers.getElement('bilingualMode');
+        const plainTextModeCheckbox = DomHelpers.getElement('plainTextMode');
+        const keepEmphasisCheckbox = DomHelpers.getElement('plainTextKeepEmphasis');
 
         const prefs = {
             lastProvider: DomHelpers.getValue('llmProvider'),
@@ -430,12 +620,21 @@ export const SettingsManager = {
             outputFilenamePattern: DomHelpers.getValue('outputFilenamePattern'),
             ttsEnabled: ttsEnabledCheckbox ? ttsEnabledCheckbox.checked : false,
             textCleanup: textCleanupCheckbox ? textCleanupCheckbox.checked : false,
-            refineTranslation: refineTranslationCheckbox ? refineTranslationCheckbox.checked : false,
             bilingualMode: bilingualModeCheckbox ? bilingualModeCheckbox.checked : false,
-            customInstructionFile: DomHelpers.getValue('customInstructionSelect') || ''
+            plainTextMode: plainTextModeCheckbox ? plainTextModeCheckbox.checked : false,
+            plainTextKeepEmphasis: keepEmphasisCheckbox ? keepEmphasisCheckbox.checked : false,
+            // While the saved preset waits for the list to load, the select still
+            // shows a default option: keep the pending value so it is not synced away.
+            customInstructionFile: window.__pendingCustomInstructionSelection
+                || DomHelpers.getValue('customInstructionSelect')
+                || ''
         };
 
         this.saveLocalPreferences(prefs);
+
+        if (remote) {
+            this._pushSyncedPreferences(prefs);
+        }
     },
 
     /**
@@ -448,41 +647,6 @@ export const SettingsManager = {
             return DomHelpers.getValue(customInputId) || selectVal;
         }
         return selectVal;
-    },
-
-    /**
-     * Save API key to .env file via server
-     * @param {string} provider - Provider name (gemini, openai, openrouter)
-     * @param {string} apiKey - The API key to save
-     * @returns {Promise<boolean>} Success status
-     */
-    async saveApiKey(provider, apiKey) {
-        const keyMap = {
-            'gemini': 'GEMINI_API_KEY',
-            'openai': 'OPENAI_API_KEY',
-            'openrouter': 'OPENROUTER_API_KEY',
-            'mistral': 'MISTRAL_API_KEY',
-            'deepseek': 'DEEPSEEK_API_KEY',
-            'poe': 'POE_API_KEY',
-            'nim': 'NIM_API_KEY'
-        };
-
-        const envKey = keyMap[provider];
-        if (!envKey) {
-            console.error('Unknown provider:', provider);
-            return false;
-        }
-
-        try {
-            const result = await ApiClient.saveSettings({ [envKey]: apiKey });
-            if (result.success) {
-                MessageLogger.addLog(`API key saved for ${provider}`);
-                return true;
-            }
-            return false;
-        } catch {
-            return false;
-        }
     },
 
     /**
@@ -538,6 +702,54 @@ export const SettingsManager = {
                 envSettings['OUTPUT_FILENAME_PATTERN'] = filenamePattern;
             }
 
+            // Save disable auto-pause flag (runtime behavior default)
+            const disableAutoPauseCheckbox = DomHelpers.getElement('disableAutoPause');
+            envSettings['DISABLE_AUTO_PAUSE'] = (disableAutoPauseCheckbox && disableAutoPauseCheckbox.checked) ? 'true' : 'false';
+
+            // Save failure report flag (issue #232)
+            const failureReportCheckbox = DomHelpers.getElement('failureReport');
+            envSettings['WRITE_FAILURE_REPORT'] = (failureReportCheckbox && failureReportCheckbox.checked) ? 'true' : 'false';
+
+            // Save reasoning effort (advanced; empty = off)
+            envSettings['REASONING_EFFORT'] = DomHelpers.getValue('reasoningEffort') || '';
+
+            // Save parallel-requests default (the per-job request still overrides
+            // this; it only seeds the input on next load). Backend clamps it.
+            const parallelWorkersInput = DomHelpers.getElement('parallelWorkers');
+            if (parallelWorkersInput) {
+                const pw = parseInt(parallelWorkersInput.value, 10);
+                envSettings['PARALLEL_TRANSLATIONS'] = String(Number.isFinite(pw) && pw > 0 ? pw : 1);
+            }
+
+            // Save chunker budget. Backend floors it at MIN_CHUNK_SIZE_TOKENS
+            // and applies it to new jobs without a restart (reloadable setting).
+            const maxTokensInput = DomHelpers.getElement('maxTokensPerChunk');
+            if (maxTokensInput) {
+                const mt = parseInt(maxTokensInput.value, 10);
+                if (Number.isFinite(mt) && mt > 0) {
+                    envSettings['MAX_TOKENS_PER_CHUNK'] = String(mt);
+                }
+            }
+
+            // Webhook notifications — always serialized (even empty) so the user
+            // can disable notifications by clearing the URL and clicking Save.
+            const notifyUrl = DomHelpers.getElement('notifyWebhookUrl');
+            if (notifyUrl) {
+                envSettings['NOTIFY_WEBHOOK_URL'] = notifyUrl.value.trim();
+                envSettings['NOTIFY_WEBHOOK_METHOD'] = DomHelpers.getValue('notifyWebhookMethod') || 'POST';
+                envSettings['NOTIFY_WEBHOOK_HEADERS'] = (DomHelpers.getValue('notifyWebhookHeaders') || '').trim();
+                envSettings['NOTIFY_WEBHOOK_PAYLOAD'] = (DomHelpers.getValue('notifyWebhookPayload') || '').trim();
+                const onSuccess = DomHelpers.getElement('notifyOnSuccess');
+                const onFailure = DomHelpers.getElement('notifyOnFailure');
+                const onInterruption = DomHelpers.getElement('notifyOnInterruption');
+                envSettings['NOTIFY_ON_SUCCESS'] = (onSuccess && onSuccess.checked) ? 'true' : 'false';
+                envSettings['NOTIFY_ON_FAILURE'] = (onFailure && onFailure.checked) ? 'true' : 'false';
+                envSettings['NOTIFY_ON_INTERRUPTION'] = (onInterruption && onInterruption.checked) ? 'true' : 'false';
+                const timeoutRaw = DomHelpers.getValue('notifyTimeoutSeconds');
+                const timeoutNum = parseInt(timeoutRaw, 10);
+                envSettings['NOTIFY_TIMEOUT_SECONDS'] = Number.isFinite(timeoutNum) && timeoutNum > 0 ? String(timeoutNum) : '5';
+            }
+
             // Also save provider and model as defaults
             envSettings['LLM_PROVIDER'] = provider;
             const model = DomHelpers.getValue('model');
@@ -570,9 +782,10 @@ export const SettingsManager = {
                     const result = await ApiClient.saveSettings(envSettings);
                     // Reset the lock since user explicitly saved their choice
                     this.resetEnvModelApplied();
+                    this._clearEnvDirty();
                     return { success: true, savedToEnv: result.saved_keys };
                 } catch (e) {
-                    return { success: false, error: e.message };
+                    return { success: false, error: e.message, code: e.code, apiError: e };
                 }
             }
         }
@@ -617,6 +830,8 @@ export const SettingsManager = {
     applyPendingCustomInstructionSelection() {
         if (window.__pendingCustomInstructionSelection) {
             const select = DomHelpers.getElement('customInstructionSelect');
+            // The template ships with "None" and "Auto" options, so a non-empty
+            // select does not mean the instruction list has arrived yet.
             if (select && select.options.length > 0) {
                 // Check if the value exists in options
                 let found = false;
@@ -628,10 +843,13 @@ export const SettingsManager = {
                         break;
                     }
                 }
-                if (!found) {
+                if (found) {
+                    delete window.__pendingCustomInstructionSelection;
+                } else if (window.__customInstructionsLoaded) {
                     console.warn('[SettingsManager] Custom instruction not found:', window.__pendingCustomInstructionSelection);
+                    delete window.__pendingCustomInstructionSelection;
                 }
-                delete window.__pendingCustomInstructionSelection;
+                // Otherwise keep it pending until the list has loaded
             }
         }
     },
@@ -652,13 +870,6 @@ export const SettingsManager = {
         envModelApplied = false;
     },
 
-    /**
-     * Check if .env model was already applied
-     * @returns {boolean}
-     */
-    isEnvModelApplied() {
-        return envModelApplied;
-    },
 
     /**
      * Mark an endpoint as customized by the user
@@ -671,16 +882,19 @@ export const SettingsManager = {
     },
 
     /**
-     * Check if an endpoint was customized by the user
+     * Check if an endpoint was customized by the user.
+     * Not called by the UI today; kept because
+     * tests/unit/test_endpoint_hybrid_logic.py asserts it exists.
      * @param {string} endpointType - 'ollama' or 'openai'
      * @returns {boolean}
      */
     isEndpointCustomized(endpointType) {
         const prefs = this.getLocalPreferences();
-        return endpointType === 'openai' 
-            ? prefs.openaiEndpointCustomized 
+        return endpointType === 'openai'
+            ? prefs.openaiEndpointCustomized
             : prefs.apiEndpointCustomized;
     },
+
 
     /**
      * Reset endpoint to server default (.env value)
@@ -710,7 +924,7 @@ export const SettingsManager = {
             window.dispatchEvent(new Event('endpointReset'));
         }
         
-        MessageLogger.addLog(`↺ Endpoint reset to server default`);
+        MessageLogger.addLog(`↺ ${t('common:endpoint_reset_log')}`);
     },
 
     /**
@@ -733,35 +947,12 @@ export const SettingsManager = {
         }
     },
 
-    /**
-     * Initialize endpoint badges on page load
-     * Call this after server config is loaded
-     * @param {Object} serverConfig - The config from /api/config
-     */
-    initializeEndpointBadges(serverConfig) {
-        const prefs = this.getLocalPreferences();
-        
-        // Check Ollama endpoint
-        if (prefs.apiEndpointCustomized && prefs.lastApiEndpoint) {
-            const serverEndpoint = serverConfig.ollama_api_endpoint || serverConfig.api_endpoint;
-            if (prefs.lastApiEndpoint !== serverEndpoint) {
-                this.updateEndpointBadge('ollama', true);
-            }
-        }
-        
-        // Check OpenAI endpoint
-        if (prefs.openaiEndpointCustomized && prefs.lastOpenaiEndpoint) {
-            const serverEndpoint = serverConfig.openai_api_endpoint;
-            if (prefs.lastOpenaiEndpoint !== serverEndpoint) {
-                this.updateEndpointBadge('openai', true);
-            }
-        }
-    }
 };
 
-// Auto-save preferences when leaving page
+// Auto-save preferences when leaving page (local only: a fetch fired during
+// unload is unreliable, and the debounced auto-save already pushed the change)
 if (typeof window !== 'undefined') {
     window.addEventListener('beforeunload', () => {
-        SettingsManager.saveCurrentState();
+        SettingsManager.saveCurrentState({ remote: false });
     });
 }

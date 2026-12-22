@@ -8,8 +8,9 @@ This adapter handles plain text files by:
 4. Reconstructing the output by joining chunks
 """
 
-from pathlib import Path
 from typing import List, Dict, Any, Optional
+
+from src.core.chunking.reassembly import join_translated_chunks
 
 from .format_adapter import FormatAdapter
 from .translation_unit import TranslationUnit
@@ -65,8 +66,8 @@ class TxtAdapter(FormatAdapter):
 
             return True
 
-        except Exception:
-            return False
+        except Exception as e:
+            raise RuntimeError(f"Could not read or split the text file: {e}") from e
 
     def get_translation_units(self) -> List[TranslationUnit]:
         """
@@ -92,6 +93,48 @@ class TxtAdapter(FormatAdapter):
 
         return units
 
+    def validate_unit_translation(
+        self,
+        unit_id: str,
+        translated_content: str
+    ) -> Optional[str]:
+        """
+        Flag a translation that is far shorter than its source.
+
+        A model handed a long chunk can stop early or skip whole passages
+        while still returning a well-formed answer. Without this check the
+        unit would be saved as complete and the gap would only show up when
+        someone reads the book.
+
+        Returns:
+            None when the length is plausible, otherwise a feedback message.
+        """
+        import src.config as cfg
+        from src.core.chunking.token_chunker import count_tokens
+
+        min_ratio = cfg.MIN_TRANSLATION_LENGTH_RATIO
+        if min_ratio <= 0:
+            return None
+
+        try:
+            chunk_index = int(unit_id.split('_')[1])
+            source = self.chunks[chunk_index]['main_content']
+        except (IndexError, ValueError, KeyError):
+            return None
+
+        source_tokens = count_tokens(source)
+        if source_tokens < cfg.MIN_TOKENS_FOR_LENGTH_CHECK:
+            return None
+
+        translated_tokens = count_tokens(translated_content)
+        if translated_tokens < source_tokens * min_ratio:
+            return (
+                f"the translation has {translated_tokens} tokens for "
+                f"{source_tokens} source tokens, so part of the text was "
+                f"probably skipped"
+            )
+        return None
+
     async def save_unit_translation(
         self,
         unit_id: str,
@@ -116,7 +159,8 @@ class TxtAdapter(FormatAdapter):
                 return True
             return False
 
-        except Exception:
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             return False
 
     async def reconstruct_output(self, bilingual: bool = False) -> bytes:
@@ -132,6 +176,17 @@ class TxtAdapter(FormatAdapter):
         Returns:
             Complete translated file as bytes
         """
+        if not bilingual:
+            # Standard format: join on the separator each chunk was split on, so
+            # paragraph breaks survive the chunk seams and a sentence-level split
+            # inside a paragraph does not become a new paragraph.
+            final_text = join_translated_chunks(
+                self.translated_chunks,
+                self.chunks,
+                fallbacks=[c['main_content'] for c in self.chunks]
+            )
+            return final_text.encode('utf-8')
+
         text_chunks = []
         separator = "─" * 40
 
@@ -139,20 +194,14 @@ class TxtAdapter(FormatAdapter):
             original = self.chunks[i]['main_content'].strip()
             translated = translated_chunk.strip() if translated_chunk else original
 
-            if bilingual:
-                # Bilingual format: original, blank line, translation, separator
-                block = f"{original}\n\n{translated}\n\n{separator}"
-                text_chunks.append(block)
-            else:
-                # Standard format: translation only
-                text_chunks.append(translated if translated_chunk else original)
+            # Bilingual format: original, blank line, translation, separator
+            block = f"{original}\n\n{translated}\n\n{separator}"
+            text_chunks.append(block)
 
-        # Join chunks
-        joiner = "\n\n" if bilingual else "\n"
-        final_text = joiner.join(text_chunks)
+        final_text = "\n\n".join(text_chunks)
 
         # Remove trailing separator in bilingual mode
-        if bilingual and final_text.endswith(separator):
+        if final_text.endswith(separator):
             final_text = final_text[:-len(separator)].rstrip()
 
         return final_text.encode('utf-8')
@@ -182,13 +231,19 @@ class TxtAdapter(FormatAdapter):
 
                     if chunk_index is not None and translated_text is not None:
                         if 0 <= chunk_index < len(self.translated_chunks):
+                            # Only restore onto the same source text: after a
+                            # re-chunking the index may point at another chunk.
+                            stored_source = chunk_data.get('original_text')
+                            if (stored_source is not None
+                                    and stored_source != self.chunks[chunk_index]['main_content']):
+                                continue
                             self.translated_chunks[chunk_index] = translated_text
 
             # Return resume index
             return checkpoint_data.get('resume_from_index', 0)
 
-        except Exception:
-            return 0
+        except Exception as e:
+            raise RuntimeError(f"Could not restore the text checkpoint: {e}") from e
 
     async def cleanup(self):
         """

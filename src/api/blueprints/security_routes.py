@@ -4,6 +4,7 @@ Security and file upload routes
 from pathlib import Path
 from flask import Blueprint, request, jsonify, current_app
 
+from src.api.services.path_validator import PathValidator
 from src.utils.security import SecureFileHandler, rate_limiter, get_client_ip, SecurityError
 from src.utils.language_detector import LanguageDetector
 
@@ -70,8 +71,16 @@ def create_security_blueprint(output_dir):
                 file_type = "epub"
             elif original_filename.endswith('.srt'):
                 file_type = "srt"
+            elif original_filename.endswith('.pgn'):
+                file_type = "pgn"
             elif original_filename.endswith('.docx'):
                 file_type = "docx"
+            elif original_filename.endswith('.pdf'):
+                file_type = "pdf"
+            elif original_filename.endswith(('.md', '.markdown')):
+                file_type = "md"
+            elif original_filename.endswith('.fb2'):
+                file_type = "fb2"
             else:
                 file_type = "txt"
 
@@ -192,11 +201,17 @@ def create_security_blueprint(output_dir):
                 "window_seconds": rate_limiter._window_seconds,
                 "max_requests": rate_limiter._max_requests
             },
+            "upload_directory": str(secure_file_handler.upload_dir)
         })
 
     @bp.route('/api/uploads/verify', methods=['POST'])
     def verify_uploaded_files():
-        """Verify which uploaded files still exist on the server"""
+        """Verify which uploaded files still exist on the server.
+
+        Only answers for paths inside the uploads directory: anything else is
+        reported missing without touching the disk, so the endpoint cannot be
+        used to probe whether arbitrary server paths exist.
+        """
         try:
             data = request.json
             if not data or 'file_paths' not in data:
@@ -209,16 +224,10 @@ def create_security_blueprint(output_dir):
             existing_files = []
             missing_files = []
 
-            upload_dir_resolved = secure_file_handler.upload_dir.resolve()
             for file_path_str in file_paths:
-                file_path = Path(file_path_str)
-                try:
-                    resolved = file_path.resolve()
-                    if not resolved.is_relative_to(upload_dir_resolved):
-                        continue
-                except (ValueError, OSError):
-                    continue
-                if file_path.exists():
+                if (isinstance(file_path_str, str) and file_path_str
+                        and PathValidator.is_within_directory(file_path_str, upload_dir)
+                        and Path(file_path_str).is_file()):
                     existing_files.append(file_path_str)
                 else:
                     missing_files.append(file_path_str)
@@ -243,15 +252,13 @@ def create_security_blueprint(output_dir):
             file_path_str = data['file_path']
             file_path = Path(file_path_str)
 
-            # Security: ensure file exists
+            # Security: containment first, so the answer never reveals
+            # whether a file outside the upload directory exists.
+            if not PathValidator.is_within_directory(file_path, secure_file_handler.upload_dir):
+                return jsonify({"error": "Access denied"}), 403
+
             if not file_path.exists():
                 return jsonify({"error": "File not found"}), 404
-
-            # Security: ensure file is within upload directory
-            resolved = file_path.resolve()
-            upload_resolved = secure_file_handler.upload_dir.resolve()
-            if not resolved.is_relative_to(upload_resolved):
-                return jsonify({"error": "Access denied"}), 403
 
             # Read file and detect language
             with open(file_path, 'rb') as f:
@@ -297,8 +304,7 @@ def create_security_blueprint(output_dir):
             thumbnail_path = thumbnails_dir / safe_filename
 
             # Security: ensure path is within thumbnails directory
-            resolved = thumbnail_path.resolve()
-            if not resolved.is_relative_to(thumbnails_dir.resolve()):
+            if not PathValidator.is_within_directory(thumbnail_path, thumbnails_dir):
                 return jsonify({"error": "Access denied"}), 403
 
             if not thumbnail_path.exists():

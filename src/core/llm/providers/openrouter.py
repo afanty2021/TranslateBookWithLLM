@@ -1,49 +1,42 @@
 """
 OpenRouter provider implementation.
 
-This module provides the OpenRouterProvider class for interacting with
-OpenRouter's API, which provides access to 200+ models.
+OpenRouter gives unified access to 200+ models through the OpenAI
+chat-completions protocol (shared implementation in ``openai_chat``). This
+module only configures it:
 
-Features:
-    - Access to 200+ models (Claude, GPT-4, Llama, Mistral, etc.)
-    - Built-in cost tracking
-    - Model validation
-    - Automatic context size detection
+    - endpoints, attribution headers and the model / preset listings;
+    - billed cost read from ``usage.cost`` (flat-rate estimate when absent);
+    - reasoning disabled by default (translation-friendly), per the model
+      metadata of the catalog; mandatory-reasoning models get their lowest
+      effort instead;
+    - account presets (@preset/<slug>) listed with the models. Presets hold
+      settings TBL has no options for (provider routing, model fallbacks),
+      edited on openrouter.ai, so no sampling or reasoning override is sent
+      for them.
 """
 
-from typing import Optional, Dict, Any, Callable
-import httpx
-import asyncio
-import json
+import logging
+from typing import Any, Dict, List, Optional, Tuple, Union
 
-from src.config import REQUEST_TIMEOUT, MAX_TRANSLATION_ATTEMPTS
-from ..base import LLMProvider, LLMResponse
-from ..exceptions import ContextOverflowError, RateLimitError
-from ..utils.logging import LLMLogger
+from src.config import OPENROUTER_DISABLE_THINKING
+
+from ..base import LLMRequest
+from ..catalog import CatalogCache
+from ..policy import RetryPolicy
+from .openai_chat import OpenAIChatProvider
+
+logger = logging.getLogger("llm.openrouter")
 
 
-class OpenRouterProvider(LLMProvider):
+class OpenRouterProvider(OpenAIChatProvider):
     """
     Provider for OpenRouter API.
 
-    OpenRouter provides unified access to multiple LLM providers including:
-        - Anthropic (Claude)
-        - OpenAI (GPT-4, GPT-3.5)
-        - Meta (Llama)
-        - Google (Gemini, PaLM)
-        - Mistral AI
-        - And 200+ more models
-
-    Features:
-        - Automatic model validation
-        - Per-request cost tracking
-        - Session cost accumulation
-        - Context size detection
-
     Configuration:
         endpoint: https://openrouter.ai/api/v1/chat/completions
-        model: Model identifier (e.g., "anthropic/claude-3-opus")
-        api_key: OpenRouter API key
+        model: Model identifier (e.g., "anthropic/claude-3-opus") or "@preset/<slug>"
+        api_key: OpenRouter API key (one key or a comma-separated pool)
 
     Example:
         >>> provider = OpenRouterProvider(
@@ -57,74 +50,252 @@ class OpenRouterProvider(LLMProvider):
     # OpenRouter API endpoints
     API_URL = "https://openrouter.ai/api/v1/chat/completions"
     MODELS_URL = "https://openrouter.ai/api/v1/models"
+    PRESETS_URL = "https://openrouter.ai/api/v1/presets"
 
-    # Session cost tracking (class-level)
-    _session_cost = 0.0
-    _session_tokens = {"prompt": 0, "completion": 0}
-    _cost_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+    DISPLAY_NAME = "OpenRouter"
+    STATUS_HINTS = {
+        404: "model not found, check https://openrouter.ai/models",
+        402: "insufficient OpenRouter credits",
+    }
+
+    # Presets are referenced as a model string: "@preset/<slug>"
+    PRESET_PREFIX = "@preset/"
+    PRESETS_PAGE_SIZE = 100  # API maximum
+    PRESETS_MAX_PAGES = 10
+
+    # Rates (USD per 1M tokens) used ONLY when a response carries no usage.cost.
+    FALLBACK_PROMPT_RATE_PER_M = 0.50
+    FALLBACK_COMPLETION_RATE_PER_M = 1.50
 
     # Fallback text-only models (sorted by cost, cheapest first)
     FALLBACK_MODELS = [
         # === CHEAP MODELS ===
-        "google/gemini-2.0-flash-001",
-        "meta-llama/llama-3.3-70b-instruct",
-        "qwen/qwen-2.5-72b-instruct",
-        "mistralai/mistral-small-24b-instruct-2501",
+        "qwen/qwen4-35b-a3b",
+        "z-ai/glm-5.3-flash",
+        "mistralai/mistral-5-flash",
+        "deepseek/deepseek-v4-flash",
+        "openai/gpt-6-luna",
+        "anthropic/claude-haiku-5.5",
         # === MID-TIER MODELS ===
-        "anthropic/claude-3-5-haiku-20241022",
-        "openai/gpt-4o-mini",
-        "google/gemini-1.5-pro",
-        "deepseek/deepseek-chat",
+        "google/gemini-3.5-flash-lite",
+        "meta-llama/llama-4-maverick",
+        "mistralai/mistral-large-4-0",
+        "google/gemini-3.6-flash",
+        "deepseek/deepseek-v4-pro",
+        "openai/gpt-6.1-terra",
+        "qwen/qwen4-max",
         # === PREMIUM MODELS ===
-        "anthropic/claude-sonnet-4",
-        "openai/gpt-4o",
-        "anthropic/claude-3-5-sonnet-20241022",
+        "google/gemini-4-hydrogen",
+        "anthropic/claude-sonnet-5.5",
+        "openai/gpt-6.2-sol",
     ]
 
-    def __init__(self, api_key: str, model: str = "anthropic/claude-sonnet-4"):
+    # --- Reasoning override ------------------------------------------------
+    # OpenRouter exposes one unified `reasoning` request parameter, and
+    # /api/v1/models describes each model's reasoning support:
+    #   "reasoning": {"mandatory": bool, "default_enabled": bool,
+    #                 "supported_efforts": [...], "default_effort": "..."}
+    # plus "reasoning" in `supported_parameters`. Many models reason by default
+    # (DeepSeek V4.x at effort "high", Qwen 3.x), which multiplies billed output
+    # tokens for no gain on translation. So the default is reasoning OFF:
+    # {"enabled": False} where optional; mandatory-reasoning models reject that
+    # and get their lowest supported effort. Users can opt in with
+    # REASONING_EFFORT (low/medium/high): it is sent when the model lists it.
+
+    # Effort levels ordered least-thinking first.
+    REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+    # Model catalog entries, fetched once per process: {model_id: model_dict}.
+    # A failed fetch is retried after CATALOG_RETRY_SECONDS. The cache is safe
+    # to share across the per-job event loops (see CatalogCache).
+    CATALOG_RETRY_SECONDS = 300
+    _catalog = CatalogCache("OpenRouter", retry_seconds=CATALOG_RETRY_SECONDS)
+    # Resolved override per (model, opted-in effort, disable_thinking): reasoning dict, or {} for none
+    _reasoning_overrides: Dict[Tuple[str, str, bool], Dict[str, Any]] = {}
+
+    def __init__(
+        self,
+        api_key: Union[str, List[str]],
+        model: str = "anthropic/claude-sonnet-5.5",
+        disable_thinking: bool = OPENROUTER_DISABLE_THINKING,
+        *,
+        retry_policy: Optional[RetryPolicy] = None,
+        temperature: Optional[float] = None,
+        log_callback=None,
+    ):
         """
         Initialize the OpenRouter provider.
 
         Args:
             api_key: OpenRouter API key
-            model: Model identifier (default: anthropic/claude-sonnet-4)
+            model: Model identifier (default: anthropic/claude-sonnet-5.5)
+            disable_thinking: Turn reasoning off (or down to the lowest effort
+                on models where it is mandatory). Reasoning tokens are billed
+                as output: DeepSeek V4.1 Flash was seen producing 4.7k-31k
+                output tokens for ~3k-token translation chunks with it on.
         """
-        super().__init__(model)
-        self.api_key = api_key
-        self._llm_logger = LLMLogger("OpenRouter")
+        super().__init__(
+            api_key=api_key, model=model, provider_name="openrouter",
+            retry_policy=retry_policy, temperature=temperature, log_callback=log_callback,
+        )
+        self.disable_thinking = disable_thinking
+        self._warned_reasoning_tokens = False
 
-    @classmethod
-    def get_session_cost(cls) -> tuple:
+    # ------------------------------------------------------- reasoning
+    async def _load_model_catalog(self) -> Optional[Dict[str, Dict[str, Any]]]:
         """
-        Get the current session cost and token usage.
+        OpenRouter's model catalog (reasoning metadata included).
 
-        Returns:
-            Tuple of (total_cost_usd, token_counts_dict)
+        Fetched once per process. Returns None when the catalog is
+        unreachable, which means "unknown" and not "no models"; the fetch is
+        retried once CATALOG_RETRY_SECONDS have passed.
         """
-        return cls._session_cost, cls._session_tokens.copy()
+        async def fetch():
+            client = await self._get_client()
+            response = await client.get(
+                self.MODELS_URL,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                timeout=30
+            )
+            response.raise_for_status()
+            return {m["id"]: m for m in response.json().get("data", []) if m.get("id")}
 
-    @classmethod
-    def reset_session_cost(cls) -> None:
-        """Reset the session cost tracking."""
-        cls._session_cost = 0.0
-        cls._session_tokens = {"prompt": 0, "completion": 0}
+        return await type(self)._catalog.get(fetch)
 
-    @classmethod
-    def set_cost_callback(cls, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
-        """
-        Set a callback to receive cost updates after each API call.
+    def _opted_in_effort(self) -> str:
+        """REASONING_EFFORT normalised; "" when unset or "none" (not opted in)."""
+        wanted = (self.effective_reasoning_effort() or "").strip().lower()
+        return "" if wanted == "none" else wanted
 
-        Args:
-            callback: Function that receives a dict with:
-                - request_cost: Cost of this specific request (USD)
-                - session_cost: Cumulative session cost (USD)
-                - prompt_tokens: Tokens used for this request's prompt
-                - completion_tokens: Tokens generated in this request
-                - total_prompt_tokens: Cumulative prompt tokens
-                - total_completion_tokens: Cumulative completion tokens
-        """
-        cls._cost_callback = callback
+    @staticmethod
+    def _supported_efforts(model_info: Dict[str, Any]) -> List[str]:
+        return (model_info.get("reasoning") or {}).get("supported_efforts") or []
 
+    def _pick_reasoning_override(self, model_info: Dict[str, Any]) -> Dict[str, Any]:
+        """Map a model's catalog entry to the `reasoning` value to send."""
+        if "reasoning" not in (model_info.get("supported_parameters") or []):
+            return {}
+
+        supported = self._supported_efforts(model_info)
+        wanted = self._opted_in_effort()
+        if wanted and wanted in supported:
+            return {"effort": wanted}
+
+        reasoning = model_info.get("reasoning") or {}
+        if not reasoning.get("mandatory"):
+            return {"enabled": False}
+
+        # Mandatory reasoning: disabling is rejected, so ask for the lowest
+        # effort the model advertises. Without an effort list, leave its default.
+        for effort in self.REASONING_EFFORT_ORDER[1:]:
+            if effort in supported:
+                return {"effort": effort}
+        return {}
+
+    async def _get_reasoning_override(self, model: Optional[str] = None) -> Dict[str, Any]:
+        """Return the `reasoning` request value for the model ({} = send none)."""
+        model = model or self.model
+        wanted = self._opted_in_effort()
+        if not self.disable_thinking and not wanted:
+            return {}
+
+        # A preset carries its own model and reasoning config; don't override it.
+        if model.startswith(self.PRESET_PREFIX):
+            return {}
+
+        # disable_thinking is part of the key: providers built with different
+        # OPENROUTER_DISABLE_THINKING values share this class-level cache.
+        cache_key = (model, wanted, self.disable_thinking)
+        cached = OpenRouterProvider._reasoning_overrides.get(cache_key)
+        if cached is not None:
+            return dict(cached)
+
+        catalog = await self._load_model_catalog()
+        if catalog is None:
+            return {}
+
+        model_info = catalog.get(model)
+        if model_info is None:
+            logger.warning(f"[OpenRouter] '{model}' is not in the model catalog; "
+                           f"reasoning stays at the model default")
+            override = {}
+        else:
+            supports = "reasoning" in (model_info.get("supported_parameters") or [])
+            listed = wanted in self._supported_efforts(model_info)
+            if wanted and supports and not listed:
+                logger.warning(f"[OpenRouter] '{model}' does not list reasoning effort "
+                               f"'{wanted}'; using the default behaviour instead")
+            if not self.disable_thinking and not (wanted and supports and listed):
+                override = {}
+            else:
+                override = self._pick_reasoning_override(model_info)
+            if wanted and override.get("effort") == wanted:
+                logger.info(f"[OpenRouter] {model}: reasoning effort '{wanted}' requested "
+                            f"by REASONING_EFFORT (reasoning tokens are billed as output)")
+            elif (model_info.get("reasoning") or {}).get("mandatory") and supports:
+                logger.warning(f"[OpenRouter] '{model}' always reasons and cannot "
+                               f"turn it off; reasoning tokens are billed as output "
+                               f"(requested: {override or 'model default'})")
+            elif override:
+                logger.info(f"[OpenRouter] {model}: reasoning disabled")
+
+        OpenRouterProvider._reasoning_overrides[cache_key] = override
+        return dict(override)
+
+    # ------------------------------------------------- chat-completions hooks
+    def _headers(self, request: LLMRequest) -> Dict[str, str]:
+        headers = super()._headers(request)
+        headers["HTTP-Referer"] = "https://github.com/hydropix/TranslateBookWithLLM"
+        headers["X-Title"] = "TranslateBookWithLLM"
+        return headers
+
+    def _response_context_limit(self, request: LLMRequest) -> int:
+        return 0  # OpenRouter manages context internally
+
+    async def _optional_params(self, request: LLMRequest) -> Dict[str, Any]:
+        # A preset carries its own sampling and reasoning settings.
+        if request.model.startswith(self.PRESET_PREFIX):
+            return {}
+        params = await super()._optional_params(request)
+        reasoning = await self._get_reasoning_override(request.model)
+        if reasoning:
+            params["reasoning"] = reasoning
+        return params
+
+    @staticmethod
+    def _extract_cost(usage: Dict[str, Any]) -> Optional[float]:
+        """Return the exact billed cost (USD) from ``usage.cost``, or None if absent."""
+        raw = usage.get("cost") if isinstance(usage, dict) else None
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    def _parse_cost(self, usage: Dict[str, Any], prompt_tokens: int,
+                    completion_tokens: int) -> Tuple[Optional[float], bool]:
+        cost = self._extract_cost(usage)
+        if cost is not None:
+            return cost, False
+        # usage.cost is returned automatically (the old usage.include request
+        # flag is deprecated); fall back to flat rates if it is absent.
+        return (
+            prompt_tokens * self.FALLBACK_PROMPT_RATE_PER_M / 1_000_000
+            + completion_tokens * self.FALLBACK_COMPLETION_RATE_PER_M / 1_000_000
+        ), True
+
+    def _inspect_usage(self, usage: Dict[str, Any], request: LLMRequest) -> None:
+        details = usage.get("completion_tokens_details") or {}
+        reasoning_tokens = details.get("reasoning_tokens") or 0
+        sent = (request.state.get("optional") or {}).get("reasoning") or {}
+        if reasoning_tokens and sent.get("enabled") is False and not self._warned_reasoning_tokens:
+            self._warned_reasoning_tokens = True
+            logger.warning(f"[OpenRouter] '{request.model}' still produced {reasoning_tokens} "
+                           f"reasoning tokens with reasoning disabled; the upstream provider "
+                           f"may ignore the setting")
+
+    # ---------------------------------------------------------- listings
     async def get_available_models(self, text_only: bool = True) -> list:
         """
         Fetch available OpenRouter models from API.
@@ -157,33 +328,29 @@ class OpenRouterProvider(LLMProvider):
                 architecture = model.get("architecture", {})
                 modality = architecture.get("modality", "")
 
-                # Skip free models (they don't work reliably)
-                if ":free" in model_id:
-                    continue
-
-                # Filter logic for text-only models
                 if text_only:
-                    # Skip multimodal/vision models
                     if modality == "multimodal":
                         continue
-                    # Skip models with vision keywords
                     model_id_lower = model_id.lower()
                     vision_keywords = ["vision", "vl", "-v-", "image"]
                     if any(kw in model_id_lower for kw in vision_keywords):
                         continue
 
-                # Get pricing info
                 pricing = model.get("pricing", {})
                 prompt_price = float(pricing.get("prompt", "0") or "0")
                 completion_price = float(pricing.get("completion", "0") or "0")
 
-                # Calculate cost per 1M tokens for display
                 prompt_per_million = prompt_price * 1_000_000
                 completion_per_million = completion_price * 1_000_000
 
+                is_free = ":free" in model_id
+                display_name = model.get("name", model_id)
+                if is_free and "(free" not in display_name.lower():
+                    display_name = f"{display_name} (free, 20 req/min)"
+
                 filtered_models.append({
                     "id": model_id,
-                    "name": model.get("name", model_id),
+                    "name": display_name,
                     "context_length": model.get("context_length", 0),
                     "pricing": {
                         "prompt": prompt_price,
@@ -191,188 +358,78 @@ class OpenRouterProvider(LLMProvider):
                         "prompt_per_million": prompt_per_million,
                         "completion_per_million": completion_per_million,
                     },
-                    "total_price": prompt_price + completion_price,  # For sorting
+                    "total_price": prompt_price + completion_price,
+                    "is_free": is_free,
                 })
 
-            # Sort by total price (cheapest first)
-            filtered_models.sort(key=lambda x: x["total_price"])
+            # Sort: paid models by price ascending, free models last (shared 20 req/min limit)
+            filtered_models.sort(key=lambda x: (x["is_free"], x["total_price"]))
 
             if len(filtered_models) < 5:
                 return self._get_fallback_models()
 
-            return filtered_models
+            # The key's presets go first: they are the user's own configurations
+            return await self.get_presets() + filtered_models
 
         except Exception as e:
-            self._llm_logger.warning(f"Failed to fetch OpenRouter models: {e}")
+            logger.warning(f"[OpenRouter] Failed to fetch models: {e}")
             return self._get_fallback_models()
+
+    async def get_presets(self) -> list:
+        """
+        Fetch the active presets visible to this API key.
+
+        Each preset is returned in the same shape as a model entry, with
+        id "@preset/<slug>", so it can be selected and sent as the model.
+        Failures are non-fatal: the model list is still usable without presets.
+
+        Returns:
+            List of preset dicts sorted by id (empty on error or when none)
+        """
+        if not self.api_key:
+            return []
+
+        presets = []
+        try:
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            client = await self._get_client()
+
+            for page in range(self.PRESETS_MAX_PAGES):
+                response = await client.get(
+                    self.PRESETS_URL,
+                    headers=headers,
+                    params={"limit": self.PRESETS_PAGE_SIZE,
+                            "offset": page * self.PRESETS_PAGE_SIZE},
+                    timeout=15
+                )
+                response.raise_for_status()
+                body = response.json()
+                page_data = body.get("data", [])
+
+                for preset in page_data:
+                    slug = preset.get("slug")
+                    if not slug or preset.get("status", "active") != "active":
+                        continue
+                    preset_id = f"{self.PRESET_PREFIX}{slug}"
+                    presets.append({
+                        "id": preset_id,
+                        "name": preset_id,
+                        "description": preset.get("description") or "",
+                        "is_preset": True,
+                    })
+
+                total = body.get("total_count", 0)
+                if len(page_data) < self.PRESETS_PAGE_SIZE or \
+                        (page + 1) * self.PRESETS_PAGE_SIZE >= total:
+                    break
+
+        except Exception as e:
+            logger.warning(f"[OpenRouter] Failed to fetch presets: {e}")
+
+        presets.sort(key=lambda p: p["id"])
+        return presets
 
     def _get_fallback_models(self) -> list:
         """Return fallback models list when API fetch fails."""
         return [{"id": m, "name": m, "pricing": {"prompt": 0, "completion": 0}}
                 for m in self.FALLBACK_MODELS]
-
-    async def generate(self, prompt: str, timeout: int = REQUEST_TIMEOUT,
-                      system_prompt: Optional[str] = None) -> Optional[LLMResponse]:
-        """
-        Generate text using OpenRouter API with cost tracking.
-
-        Args:
-            prompt: The user prompt (content to translate)
-            timeout: Request timeout in seconds
-            system_prompt: Optional system prompt (role/instructions)
-
-        Returns:
-            LLMResponse with content and token usage info, or None if failed
-
-        Raises:
-            ContextOverflowError: If input exceeds model's context window
-        """
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/hydropix/TranslateBookWithLLM",
-            "X-Title": "TranslateBookWithLLM",
-        }
-
-        # Build messages array
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            # Disable thinking/reasoning mode for models like DeepSeek, Qwen via OpenRouter
-            # OpenRouter passes these parameters to the underlying model
-            "thinking": False,
-            "enable_thinking": False,
-        }
-
-        client = await self._get_client()
-        for attempt in range(MAX_TRANSLATION_ATTEMPTS):
-            try:
-                response = await client.post(
-                    self.API_URL,
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout
-                )
-                response.raise_for_status()
-
-                result = response.json()
-
-                if "choices" not in result or len(result["choices"]) == 0:
-                    self._llm_logger.warning(f"Unexpected response format: {result}")
-                    return None
-
-                response_text = result["choices"][0].get("message", {}).get("content", "")
-
-                # Track cost from usage data
-                usage = result.get("usage", {})
-                prompt_tokens = usage.get("prompt_tokens", 0)
-                completion_tokens = usage.get("completion_tokens", 0)
-
-                # OpenRouter returns cost in the response (in USD)
-                if "cost" in result:
-                    cost = float(result.get("cost", 0))
-                else:
-                    # Fallback estimate (using typical rates)
-                    cost = (prompt_tokens * 0.50 / 1_000_000) + (completion_tokens * 1.50 / 1_000_000)
-
-                # Update session tracking
-                OpenRouterProvider._session_cost += cost
-                OpenRouterProvider._session_tokens["prompt"] += prompt_tokens
-                OpenRouterProvider._session_tokens["completion"] += completion_tokens
-
-                # Log cost info
-                self._llm_logger.info(
-                    f"OpenRouter: {prompt_tokens}+{completion_tokens} tokens | "
-                    f"Cost: ${cost:.6f} (session: ${OpenRouterProvider._session_cost:.4f})"
-                )
-
-                # Call cost callback if set
-                if OpenRouterProvider._cost_callback:
-                    try:
-                        OpenRouterProvider._cost_callback({
-                            "request_cost": cost,
-                            "session_cost": OpenRouterProvider._session_cost,
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_prompt_tokens": OpenRouterProvider._session_tokens["prompt"],
-                            "total_completion_tokens": OpenRouterProvider._session_tokens["completion"],
-                        })
-                    except Exception as cb_err:
-                        self._llm_logger.warning(f"Cost callback error: {cb_err}")
-
-                return LLMResponse(
-                    content=response_text,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    context_used=prompt_tokens + completion_tokens,
-                    context_limit=0,  # OpenRouter manages context internally
-                    was_truncated=False
-                )
-
-            except httpx.TimeoutException as e:
-                self._llm_logger.timeout(attempt, MAX_TRANSLATION_ATTEMPTS)
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-            except httpx.HTTPStatusError as e:
-                error_body = ""
-                error_message = str(e)
-                if hasattr(e, 'response') and hasattr(e.response, 'text'):
-                    error_body = e.response.text[:500]
-                    error_message = f"{e} - {error_body}"
-
-                # Handle rate limiting (429)
-                if self._is_rate_limited(e.response.status_code):
-                    wait_time = self._get_retry_wait(attempt, dict(e.response.headers))
-                    self._llm_logger.rate_limit(attempt, MAX_TRANSLATION_ATTEMPTS, wait_time)
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(wait_time)
-                        continue
-                    raise RateLimitError(
-                        f"OpenRouter rate limit exceeded after {MAX_TRANSLATION_ATTEMPTS} attempts",
-                        retry_after=wait_time,
-                        provider="openrouter"
-                    )
-
-                # Parse OpenRouter specific error messages
-                if e.response.status_code == 404:
-                    print(f"❌ OpenRouter: Model '{self.model}' not found!")
-                    print(f"   Check available models at https://openrouter.ai/models")
-                    print(f"   Response: {error_body}")
-                elif e.response.status_code == 401:
-                    print(f"❌ OpenRouter: Invalid API key!")
-                elif e.response.status_code == 402:
-                    print(f"❌ OpenRouter: Insufficient credits!")
-                else:
-                    print(f"OpenRouter API HTTP Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                    print(f"Response details: Status {e.response.status_code}, Body: {error_body}...")
-
-                # Detect context overflow errors
-                if self._is_context_overflow(error_message):
-                    raise ContextOverflowError(f"OpenRouter context overflow: {error_message}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-            except json.JSONDecodeError as e:
-                print(f"OpenRouter API JSON Decode Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-            except Exception as e:
-                print(f"OpenRouter API Unknown Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-        return None

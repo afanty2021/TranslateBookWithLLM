@@ -17,11 +17,19 @@ class SRTProcessor:
     def parse_srt(self, content: str) -> List[Dict[str, str]]:
         subtitles = []
 
+        # A UTF-8 BOM read as text would glue U+FEFF to the first cue number.
+        content = content.lstrip('\ufeff')
+
         content = content.replace('\r\n', '\n').replace('\r', '\n')
         if not content.endswith('\n'):
             content += '\n'
 
-        blocks = content.split('\n\n')
+        # A blank line that holds spaces or tabs still ends a cue when the next
+        # cue header follows; inside cue text it stays text
+        blocks = re.split(
+            r'\n\n|\n[ \t]+\n(?=\s*\d+[ \t]*\n\s*\d{2}:\d{2}:\d{2},\d{3}\s*-->)',
+            content,
+        )
 
         for block in blocks:
             block = block.strip()
@@ -32,9 +40,9 @@ class SRTProcessor:
             if len(lines) < 3:
                 continue
 
-            if not lines[0].isdigit():
+            number = lines[0].strip()
+            if not number.isdigit():
                 continue
-            number = lines[0]
 
             timecode_match = re.match(r'(\d{2}:\d{2}:\d{2},\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2},\d{3})', lines[1])
             if not timecode_match:
@@ -68,7 +76,7 @@ class SRTProcessor:
     def update_translated_subtitles(self, subtitles: List[Dict[str, str]],
                                     translations: Dict[int, str]) -> List[Dict[str, str]]:
         for idx, translation in translations.items():
-            if idx < len(subtitles):
+            if 0 <= idx < len(subtitles):
                 subtitles[idx]['text'] = translation
 
         return subtitles

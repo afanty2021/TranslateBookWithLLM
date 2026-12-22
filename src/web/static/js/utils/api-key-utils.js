@@ -6,6 +6,8 @@
  */
 
 import { DomHelpers } from '../ui/dom-helpers.js';
+import { t } from '../i18n/i18n.js';
+import { openaiEndpointRequiresKey } from './openai-endpoint.js';
 
 /**
  * Map of field IDs to their status span IDs
@@ -101,51 +103,60 @@ export const ApiKeyUtils = {
         return this.getValue(fieldId);
     },
 
-    /**
-     * Check if API key is available for a specific provider
-     * @param {string} provider - Provider name
-     * @returns {boolean} True if key is available
-     */
-    isAvailableForProvider(provider) {
-        const fieldId = this.getFieldIdForProvider(provider);
-        if (!fieldId) return false;
-        return this.isAvailable(fieldId);
-    },
 
     /**
-     * Setup API key field with proper placeholder/indicator and status badge
+     * Setup API key field with proper placeholder/indicator and status badge.
+     * When `keyCount > 1`, signals the active rotation pool size so users can
+     * verify their multi-key .env config actually parsed.
+     *
      * @param {string} fieldId - Input field ID
      * @param {boolean} isConfigured - Whether key is configured in .env
-     * @param {string} maskedValue - Masked value (e.g., "***1234") if configured
+     * @param {string} maskedValue - Masked indicator (e.g. "***1234") for the last key
+     * @param {number} [keyCount=1] - Number of keys in the rotation pool
      */
-    setupField(fieldId, isConfigured, maskedValue) {
+    setupField(fieldId, isConfigured, maskedValue, keyCount = 1) {
         const field = DomHelpers.getElement(fieldId);
         if (!field) return;
 
         const statusSpan = DomHelpers.getElement(this.getStatusIdForField(fieldId));
 
         if (isConfigured) {
-            // Key is configured in .env - show masked indicator as placeholder
             field.value = '';
-            field.placeholder = maskedValue
-                ? `Using .env key (${maskedValue})`
-                : 'Using .env key';
+            const count = Math.max(1, keyCount | 0);
+            if (count > 1) {
+                field.placeholder = maskedValue
+                    ? t('settings:key_using_env_multi_with_masked', { count, masked: maskedValue })
+                    : t('settings:key_using_env_multi', { count });
+            } else {
+                field.placeholder = maskedValue
+                    ? t('settings:key_using_env_single_with_masked', { masked: maskedValue })
+                    : t('settings:key_using_env_single');
+            }
             field.dataset.envConfigured = 'true';
+            field.dataset.envKeyCount = String(count);
 
-            // Update status badge
             if (statusSpan) {
-                statusSpan.textContent = '✓ Configured';
+                // data-i18n* lets applyToDOM re-translate the tag on a locale switch.
+                if (count > 1) {
+                    statusSpan.setAttribute('data-i18n', 'settings:key_status_configured_rotation');
+                    statusSpan.setAttribute('data-i18n-params', JSON.stringify({ count }));
+                    statusSpan.textContent = t('settings:key_status_configured_rotation', { count });
+                } else {
+                    statusSpan.setAttribute('data-i18n', 'settings:key_status_configured');
+                    statusSpan.removeAttribute('data-i18n-params');
+                    statusSpan.textContent = t('settings:key_status_configured');
+                }
                 statusSpan.className = 'key-status configured';
             }
         } else {
-            // Key is NOT configured - show instruction placeholder
             field.value = '';
             field.dataset.envConfigured = 'false';
-            // Keep original placeholder from HTML
+            field.dataset.envKeyCount = '0';
 
-            // Update status badge
             if (statusSpan) {
-                statusSpan.textContent = '⚠ Not set';
+                statusSpan.setAttribute('data-i18n', 'settings:key_status_not_configured_badge');
+                statusSpan.removeAttribute('data-i18n-params');
+                statusSpan.textContent = t('settings:key_status_not_configured_badge');
                 statusSpan.className = 'key-status not-configured';
             }
         }
@@ -168,38 +179,33 @@ export const ApiKeyUtils = {
         const isAvailable = this.isAvailable(fieldId);
 
         if (provider === 'gemini' && !isAvailable) {
-            return { valid: false, message: 'Gemini API key is required when using Gemini provider.' };
+            return { valid: false, message: t('errors:api_key_required_gemini') };
         }
 
-        if (provider === 'openai' && !isAvailable) {
-            // OpenAI API key is only required for official OpenAI endpoint
-            // Local servers (llama.cpp, LM Studio, vLLM, etc.) don't need an API key
-            const isLocalEndpoint = endpoint.includes('localhost') || endpoint.includes('127.0.0.1');
-            const isOfficialEndpoint = endpoint.includes('api.openai.com');
-
-            if (isOfficialEndpoint || !isLocalEndpoint) {
-                return { valid: false, message: 'API key is required when using OpenAI cloud API.' };
-            }
+        if (provider === 'openai' && !isAvailable && openaiEndpointRequiresKey(endpoint)) {
+            // Only the official OpenAI API needs a key; self-hosted
+            // OpenAI-compatible servers on the LAN may run keyless.
+            return { valid: false, message: t('errors:api_key_required_openai') };
         }
 
         if (provider === 'openrouter' && !isAvailable) {
-            return { valid: false, message: 'OpenRouter API key is required when using OpenRouter provider.' };
+            return { valid: false, message: t('errors:api_key_required_openrouter') };
         }
 
         if (provider === 'mistral' && !isAvailable) {
-            return { valid: false, message: 'Mistral API key is required when using Mistral provider.' };
+            return { valid: false, message: t('errors:api_key_required_mistral') };
         }
 
         if (provider === 'deepseek' && !isAvailable) {
-            return { valid: false, message: 'DeepSeek API key is required when using DeepSeek provider.' };
+            return { valid: false, message: t('errors:api_key_required_deepseek') };
         }
 
         if (provider === 'poe' && !isAvailable) {
-            return { valid: false, message: 'Poe API key is required. Get your key at poe.com/api_key' };
+            return { valid: false, message: t('errors:api_key_required_poe') };
         }
 
         if (provider === 'nim' && !isAvailable) {
-            return { valid: false, message: 'NVIDIA NIM API key is required when using NIM provider.' };
+            return { valid: false, message: t('errors:api_key_required_nim') };
         }
 
         return { valid: true, message: '' };

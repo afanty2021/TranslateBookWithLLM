@@ -8,10 +8,15 @@ Solutions to common problems with TranslateBookWithLLM.
 
 - [Connection Issues](#connection-issues)
 - [Model Issues](#model-issues)
+- [Context Length Configuration](#context-length-configuration)
 - [Performance Issues](#performance-issues)
 - [Thinking Models](#thinking-models)
 - [EPUB Issues](#epub-issues)
+- [TXT Issues](#txt-issues)
 - [SRT Issues](#srt-issues)
+- [PDF Issues](#pdf-issues)
+- [DOCX Issues](#docx-issues)
+- [Style Preset Issues](#style-preset-issues)
 - [Web Interface Issues](#web-interface-issues)
 - [Configuration Issues](#configuration-issues)
 - [Language Detection Issues](#language-detection-issues)
@@ -35,7 +40,7 @@ Solutions to common problems with TranslateBookWithLLM.
 4. Check firewall (allow port 11434)
 5. Verify endpoint in `.env`: `API_ENDPOINT=http://localhost:11434/api/generate`
 
-### "Invalid API key" (Gemini, OpenAI, OpenRouter)
+### "Invalid API key" (cloud providers)
 
 **Cause**: Wrong, expired, or missing API key.
 
@@ -47,6 +52,10 @@ Solutions to common problems with TranslateBookWithLLM.
    - Gemini: `GEMINI_API_KEY`
    - OpenAI: `OPENAI_API_KEY`
    - OpenRouter: `OPENROUTER_API_KEY`
+   - Mistral: `MISTRAL_API_KEY`
+   - DeepSeek: `DEEPSEEK_API_KEY`
+   - Poe: `POE_API_KEY`
+   - NVIDIA NIM: `NIM_API_KEY`
 
 ### "Rate limit exceeded"
 
@@ -77,12 +86,14 @@ Solutions to common problems with TranslateBookWithLLM.
 **Cause**: Chunk is too large for model's context window.
 
 **Solutions**:
-1. Reduce chunk size: `MAX_TOKENS_PER_CHUNK=200` (default: 450)
+1. Reduce chunk size: `MAX_TOKENS_PER_CHUNK=200` (default: 450 — see [src/config.py](../src/config.py))
 2. Increase context window: `OLLAMA_NUM_CTX=8192`
 3. Enable adaptive context: `AUTO_ADJUST_CONTEXT=true` (default)
 4. Use a model with larger context window
 
 **Formula**: `required_context = prompt_tokens + (MAX_TOKENS_PER_CHUNK * 2) + 50`
+
+**See also**: [Context Length Configuration](#context-length-configuration) to find your model's real limit.
 
 ### "Out of memory" / OOM errors
 
@@ -93,6 +104,47 @@ Solutions to common problems with TranslateBookWithLLM.
 2. Reduce context window: `OLLAMA_NUM_CTX=2048`
 3. Close other applications
 4. Try a cloud provider (OpenRouter, Gemini, OpenAI)
+
+---
+
+## Context Length Configuration
+
+### "How do I set the context length?"
+
+**Cause**: The context window belongs to the model server, not to TBL. Ollama and LM Studio decide how many tokens a loaded model can hold; TBL can only stay inside that budget, or ask Ollama for a bigger one. It cannot raise the limit of an OpenAI-compatible server such as LM Studio.
+
+**Symptoms of a context window that is too small**: output truncated mid-chunk, the same sentence repeated until the response ends, or chunks left in the source language.
+
+**Step 1 — check the model's real context window**
+
+- **Ollama**: `ollama show <model>` prints the model's details, including its context length. Use `ollama list` to get the exact model name.
+- **LM Studio**: the context length is a *load setting* of the model, chosen in the app before or when the model is loaded. Check the value there and reload the model if it needs to be larger.
+
+An advertised context length is only an upper bound - a server can load the model with less.
+
+**Step 2 — set the two TBL settings in `.env`**
+
+| Setting | Default | Effect |
+|---------|---------|--------|
+| `MAX_TOKENS_PER_CHUNK` | `450` (`src/config.py`) | Hard token limit for the source text of one chunk. Editable in the web UI under Settings; values are floored at `MIN_CHUNK_SIZE_TOKENS` (50) with no upper bound. |
+| `OLLAMA_NUM_CTX` | `4096` (`src/config.py`) | Context window requested from Ollama (`num_ctx`). **Ollama only** - other providers ignore it. |
+
+**Formula**: `required_context = prompt_tokens + (MAX_TOKENS_PER_CHUNK * 2) + 50`, where `prompt_tokens` is roughly 500 (instructions) plus `MAX_TOKENS_PER_CHUNK` (source text), and the response buffer is doubled because a translation can be up to twice as long as its source.
+
+| `MAX_TOKENS_PER_CHUNK` | Context needed |
+|------------------------|----------------|
+| 450 (default) | ~2048 |
+| 700 | ~4096 |
+| 800 | ~4096 |
+| 1600 | ~8192 |
+
+There is no hard ceiling on `MAX_TOKENS_PER_CHUNK`. Large-context cloud models (Gemini, GPT, Claude) will not run out of window at any realistic value; the practical limit is translation quality, since a model asked to translate a very long passage is more likely to condense or skip parts of it, and a failed chunk is retried in full.
+
+**Solutions**:
+1. **Ollama**: raise `OLLAMA_NUM_CTX` to at least the value the formula gives, or lower `MAX_TOKENS_PER_CHUNK` until it fits the model you already load.
+2. **LM Studio, llama.cpp, vLLM and other OpenAI-compatible servers**: `OLLAMA_NUM_CTX` has no effect. Raise the context in the server's own load settings, or lower `MAX_TOKENS_PER_CHUNK` to fit what the server allocates.
+3. Leave `AUTO_ADJUST_CONTEXT=true` (default, Ollama only): the runtime starts at `ADAPTIVE_CONTEXT_INITIAL` (2048) and grows by `ADAPTIVE_CONTEXT_STEP` (2048) when a prompt would not fit, instead of allocating `OLLAMA_NUM_CTX` upfront.
+4. Remember that context costs memory - see ["Out of memory" / OOM errors](#out-of-memory--oom-errors) if raising it destabilizes the server.
 
 ---
 
@@ -197,23 +249,30 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 2. Try a larger model for better HTML handling
 3. Enable debug mode to see tag preservation details
 
-### "Technical content corrupted" (code, formulas, measurements)
+---
 
-**Cause**: Model translated content that should be preserved.
+## TXT Issues
 
-**Note**: Technical content protection is **always enabled** and automatic.
+### "Part of the book is missing from the translation"
 
-**Protected content includes**:
-- Code blocks (` ```python ``` `)
-- Inline code (`` `variable` ``)
-- LaTeX formulas (`$E=mc^2$`, `$$\int_0^1 x dx$$`)
-- Measurements (`10 Mbps`, `5V`, `100 mA`)
-- Technical IDs (`TIA/EIA-485-A`, `DS1487`)
+**Cause**: A chunk came back shorter than its source. The model hit its output token limit, or skipped or summarized a passage.
+
+**What the app does now**:
+1. Chinese and Japanese text is split on full-width punctuation (`。！？`), and files with one paragraph per line (no blank lines) are split line by line, so no chunk goes past `MAX_TOKENS_PER_CHUNK`
+2. A response the provider marks as stopped at the output limit (`finish_reason: length`) fails the chunk instead of being saved half-translated
+3. A translation with fewer tokens than `MIN_TRANSLATION_LENGTH_RATIO` (default `0.25`) times the source is retried, then the chunk is marked failed. The job ends `partial` and can be resumed
+4. A failed chunk keeps its source text in the output, so a gap is always visible
 
 **Solutions**:
-1. This should work automatically - check if content matches expected patterns
-2. Enable debug mode to see what's being protected
-3. Report issue if valid technical content is being translated
+1. Resume the job to retry the failed chunks
+2. For reasoning models, disable reasoning so it does not use up the output budget
+3. Lower `MAX_TOKENS_PER_CHUNK` if the model often stops early
+
+### "Was this odd word in the model's output?"
+
+Set `SAVE_RAW_LLM_RESPONSES=true` in `.env`. Each raw model response of a TXT or SRT job, before tag extraction, is then appended to `data/raw_responses/<translation_id>.jsonl`, with the chunk index, attempt number, token counts and finish reason. The TXT pipeline writes the extracted text as is, with no post-processing, so a word found in the raw response came from the model.
+
+The per-chunk source and extracted translation are also kept in `data/jobs.db` (`checkpoint_chunks` table).
 
 ---
 
@@ -224,8 +283,8 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 **Cause**: Subtitle timing metadata corrupted.
 
 **Solutions**:
-1. SRT uses subtitle-count based grouping (not token-based)
-2. Configure grouping: `SRT_LINES_PER_BLOCK=5`, `SRT_MAX_CHARS_PER_BLOCK=500`
+1. SRT uses fixed-count grouping: every block contains exactly `SRT_LINES_PER_BLOCK` subtitles (default 10), shared by translate and refine
+2. Tune via `SRT_LINES_PER_BLOCK=10` in `.env` — lower for tiny models (e.g. 5 for 4B params), higher for big-context models
 3. Try a smaller block size for better timing preservation
 
 ### "Subtitle numbers wrong"
@@ -236,6 +295,50 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 1. The system preserves subtitle structure automatically
 2. Try a larger model with better instruction-following
 3. Reduce `SRT_LINES_PER_BLOCK` for simpler chunks
+
+---
+
+## PDF Issues
+
+### "This PDF has no extractable text layer"
+
+**Cause**: The PDF is a scan (its pages are images). OCR is not supported.
+
+**Solution**: Run the file through an OCR tool (for example `ocrmypdf`) to add a text layer, then translate the OCR'd PDF.
+
+### "This PDF is password-protected"
+
+**Solution**: Open it with its password, save an unprotected copy, and translate that copy.
+
+### "The translated PDF does not look like the original"
+
+**Cause**: PDF output is a new, reflowed document, not an in-place translation. Headings, paragraphs, lists, images, ruled tables, paragraph colours, background boxes and the font family (serif, sans-serif, monospace) are kept. The original page positions, multi-column layouts, bold or colour inside a sentence, borderless tables and merged table cells are not reproduced.
+
+**Solutions**:
+1. If a table came out as plain paragraphs, it probably has no ruling lines: this is a known limit.
+2. If you need the exact original layout, translate the source document (DOCX, EPUB) instead of its PDF export.
+
+---
+
+## DOCX Issues
+
+### "The header or footer is still in the source language"
+
+**Cause**: In the default mode the translated DOCX is a rebuilt document. Headings, paragraphs, bold, italic and underline, lists, tables (merged cells included), images, equations and hyperlinks in body paragraphs (link target kept, link text translated) are carried over; a link inside a heading, list item or table cell keeps its text but not its target. Headers and footers are copied from the source unchanged, page-number fields and images included, but their text is not translated. Only the first section's headers and footers are kept, and section breaks are not reproduced.
+
+**Solution**: Edit the header and footer text in the translated document by hand. Plain Text Mode keeps neither headers nor footers.
+
+---
+
+## Style Preset Issues
+
+| Symptom | Cause / fix |
+|---|---|
+| Extraction returns 0 rules | Raise **Total chars**, try more **Samples**, or the sampled passages may simply be too uniform to yield distinguishable style traits. See [docs/STYLE_EXTRACTION.md](STYLE_EXTRACTION.md#sampling-reference). |
+| Preset not in the style dropdown | The filename must end in `.yaml`, `.yml`, or (legacy) `.txt` — other extensions are skipped when the list is built. If it has the right extension and still doesn't show up, check the server log for a YAML parse error. |
+| Preset has no visible effect | Confirm the phase: a preset with only `translation` set does nothing during a refine-only run, and one with only `refinement` set does nothing during a translation-only run. Check the "Phases" column (`T`, `R`, `T+R`) in the Styles tab. |
+
+See [docs/STYLE_EXTRACTION.md](STYLE_EXTRACTION.md) for the full guide.
 
 ---
 
@@ -257,7 +360,7 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 **Cause**: File too large or wrong format.
 
 **Solutions**:
-1. Check file format: `.txt`, `.epub`, `.srt` only (PDF in development)
+1. Check file format: `.txt`, `.epub`, `.srt`, `.docx`, `.pdf`
 2. Check file size limits
 3. Try a smaller file first
 4. Check directory permissions: `data/uploads/` must be writable
@@ -272,6 +375,12 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 3. Check firewall allows WebSocket connections
 4. Try a different browser
 5. Disable proxy/VPN temporarily
+
+### "Forbidden: the Host header of this request is not allowed" (HTTP 403)
+
+**Cause**: DNS-rebinding protection. With `HOST=127.0.0.1` (the default) the server only answers requests addressed to `localhost`, `127.0.0.1` or `[::1]`. With `HOST=0.0.0.0` (Docker, LAN access) it also answers private addresses and local-network names (`nas`, `*.local`, `*.lan`, ...), but not a public domain name. A reverse proxy with a public name, a custom domain or a hosts-file alias sends another name. The server log shows the rejected `Host`.
+
+**Solution**: add that name to `ALLOWED_HOSTS` in `.env` (comma-separated, optional port), for example `ALLOWED_HOSTS=translate.example.com`, then restart. If `ALLOWED_HOSTS` is set together with `HOST=0.0.0.0`, LAN clients must use one of the listed names too.
 
 ---
 
@@ -301,7 +410,7 @@ Some models (DeepSeek R1, Qwen3, QwQ, etc.) produce internal reasoning within `<
 
 **Cause**: Invalid provider name in configuration.
 
-**Valid providers**: `ollama`, `gemini`, `openai`, `openrouter`
+**Valid providers**: `ollama`, `gemini`, `openai`, `openrouter`, `mistral`, `deepseek`, `poe`, `nim`
 
 **Solutions**:
 1. Check spelling in `.env`: `LLM_PROVIDER=ollama`
@@ -428,6 +537,6 @@ The system uses structured logging with types:
 - Python version
 - LLM provider and model used
 - Error message (full traceback if available)
-- File type (EPUB, TXT, SRT)
+- File type (EPUB, DOCX, PDF, TXT, SRT)
 - Relevant `.env` settings (without API keys)
 - Debug logs if available

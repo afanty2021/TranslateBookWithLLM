@@ -4,9 +4,14 @@ __pycache__/
 /DoNotCommit/
 /translated_files/
 /data/
+deployment/data/
+deployment/translated_files/
+deployment/logs/
+**/jobs.db
 .claude/
-CLAUDE.md
 .env
+.env.*
+!.env.example
 .spec-workflow/
 /venv
 build_installer.bat
@@ -16,8 +21,28 @@ build/TranslateBookWithLLM/
 /wiki/
 .wiki_repo/
 /prompt_optimization_results
-.watermark/
 tests/.placeholder_tests/
-.telemetry/
+/tests/prompt_eval/runs/
 /plan/
 /experiments
+/benchmark_results/
+/[Dd]ebug/
+
+# Ad-hoc scratch scripts at repo root — keep them out of commits.
+# Real tests live under tests/, real entrypoints are translate.py / translation_api.py / launcher.py.
+/check_*.py
+/scratch_*.py
+/debug_*.py
+/tmp_*.py
+/test_*.py
+
+# Common secret/credential file patterns
+*.pem
+*.key
+secrets.*
+credentials.*
+*_secret.*
+*_credentials.*
+# Not a secret: the provider -> env-var table and key resolver.
+!src/core/llm/credentials.py
+.wiki_repo_archive/

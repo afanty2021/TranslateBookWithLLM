@@ -2,10 +2,11 @@
 Centralized configuration class
 """
 import os
+import re
 import sys
 import logging
 from pathlib import Path
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 from dotenv import load_dotenv
 
@@ -33,44 +34,21 @@ if _debug_mode:
     _config_logger.debug(f"📁 Looking for .env at: {_env_file.absolute()}")
     _config_logger.debug(f"📁 .env exists: {_env_exists}")
 
-if not _env_exists:
-    # Check if running as PyInstaller executable
-    _is_frozen = getattr(sys, 'frozen', False)
+# Whether the .env file is missing. The actual "no .env" warning is emitted
+# later by warn_env_config_missing(), which the entrypoints call AFTER they
+# have resolved their effective settings — so the warning shows the real CLI
+# arguments (provider, endpoint, model) instead of import-time defaults (#187).
+_is_frozen = getattr(sys, 'frozen', False)
+ENV_FILE_MISSING = not _env_exists
 
-    if not _is_frozen:
-        # Only show the interactive prompt when NOT running as executable
-        print("\n" + "="*70)
-        print("⚠️  WARNING: .env configuration file not found")
-        print("="*70)
-        print("\nThe application will run with default settings, but you may need to")
-        print("configure it for your specific setup.\n")
+if ENV_FILE_MISSING and _is_frozen and _debug_mode:
+    # Running as executable - silently use defaults
+    _config_logger.debug("⚠️  .env not found, using defaults (executable mode)")
 
-        if _env_example.exists():
-            print("📋 QUICK SETUP:")
-            print(f"   1. Copy the template: copy .env.example .env")
-            print(f"   2. Edit .env to match your configuration")
-            print(f"   3. Restart the application\n")
-        else:
-            print("📋 MANUAL SETUP:")
-            print(f"   1. Create a .env file in: {Path.cwd()}")
-            print(f"   2. Add your configuration (see documentation)")
-            print(f"   3. Restart the application\n")
-
-        print("🔧 DEFAULT SETTINGS BEING USED:")
-        print(f"   • API Endpoint: http://localhost:11434/api/generate")
-        print(f"   • LLM Provider: ollama")
-        print(f"   • Model: qwen3:14b")
-        print(f"   • Port: 5000")
-        print(f"\n💡 TIP: If using a remote server or different provider, you MUST")
-        print(f"   create a .env file with the correct settings.\n")
-        print("="*70 + "\n")
-
-        # Non-blocking warning log (replaces previous blocking call)
-        _config_logger.warning("No .env file found. Using default configuration.")
-    else:
-        # Running as executable - silently use defaults
-        if _debug_mode:
-            _config_logger.debug("⚠️  .env not found, using defaults (executable mode)")
+# Endpoints the web UI may rewrite in .env, as the process environment (Docker,
+# shell) set them before the file is read: see operator_endpoints().
+_PROCESS_ENDPOINTS = tuple(
+    os.environ.get(name, '') for name in ('OLLAMA_API_ENDPOINT', 'OPENAI_API_ENDPOINT'))
 
 # Load .env file if it exists
 _dotenv_result = load_dotenv(_env_file)
@@ -78,17 +56,240 @@ if _debug_mode:
     _config_logger.debug(f"📁 load_dotenv() returned: {_dotenv_result}")
     _config_logger.debug(f"📁 Loaded .env from: {_env_file.absolute()}")
 
-# Load from environment variables with defaults
-# Ollama endpoint configuration (provider-specific)
-OLLAMA_API_ENDPOINT = os.getenv('OLLAMA_API_ENDPOINT', 'http://localhost:11434/api/generate')
-# OpenAI-compatible endpoint configuration (for OpenAI, LM Studio, etc.)
-OPENAI_API_ENDPOINT = os.getenv('OPENAI_API_ENDPOINT', 'https://api.openai.com/v1/chat/completions')
-# Legacy API_ENDPOINT for backward compatibility (defaults to Ollama endpoint)
-API_ENDPOINT = os.getenv('API_ENDPOINT', OLLAMA_API_ENDPOINT)
-DEFAULT_MODEL = os.getenv('DEFAULT_MODEL', 'qwen3:14b')
+# Settings that the web UI can update at runtime via /api/settings.
+# Listed once so the initial load and reload_config() stay in lockstep.
+# Format: (attribute_name, env_var_name, default_value)
+_RELOADABLE_ENV_SETTINGS = (
+    ('OLLAMA_API_ENDPOINT', 'OLLAMA_API_ENDPOINT', 'http://localhost:11434/api/generate'),
+    ('OPENAI_API_ENDPOINT', 'OPENAI_API_ENDPOINT', 'https://api.openai.com/v1/chat/completions'),
+    ('DEFAULT_MODEL',       'DEFAULT_MODEL',       'qwen3:14b'),
+    ('LLM_PROVIDER',        'LLM_PROVIDER',        'ollama'),
+    ('GEMINI_API_KEY',      'GEMINI_API_KEY',      ''),
+    ('GEMINI_MODEL',        'GEMINI_MODEL',        'gemini-3.6-flash'),
+    ('OPENAI_API_KEY',      'OPENAI_API_KEY',      ''),
+    ('OPENROUTER_API_KEY',  'OPENROUTER_API_KEY',  ''),
+    ('OPENROUTER_MODEL',    'OPENROUTER_MODEL',    'anthropic/claude-sonnet-5.5'),
+    ('MISTRAL_API_KEY',     'MISTRAL_API_KEY',     ''),
+    ('MISTRAL_MODEL',       'MISTRAL_MODEL',       'mistral-large-latest'),
+    ('DEEPSEEK_API_KEY',    'DEEPSEEK_API_KEY',    ''),
+    ('DEEPSEEK_MODEL',      'DEEPSEEK_MODEL',      'deepseek-v4-pro'),
+    ('POE_API_KEY',         'POE_API_KEY',         ''),
+    ('POE_MODEL',           'POE_MODEL',           'claude-sonnet-5.5'),
+    ('NIM_API_KEY',         'NIM_API_KEY',         ''),
+    ('NIM_MODEL',           'NIM_MODEL',           'meta/llama-3.1-8b-instruct'),
+    # LiteLLM gateway (CLI-only). Provider-prefixed model name, e.g.
+    # "anthropic/claude-sonnet-4-6". Keys are read from each provider's native
+    # env var (OPENAI_API_KEY, ANTHROPIC_API_KEY, ...), not from a single key.
+    ('LITELLM_MODEL',       'LITELLM_MODEL',       ''),
+    ('OUTPUT_FILENAME_PATTERN', 'OUTPUT_FILENAME_PATTERN', '{originalName} ({targetLang}).{ext}'),
+    ('DISABLE_AUTO_PAUSE',   'DISABLE_AUTO_PAUSE',   'false'),
+    # Write `<output>.report.txt` listing untranslated chunks (issue #232).
+    ('WRITE_FAILURE_REPORT', 'WRITE_FAILURE_REPORT', 'false'),
+    # Webhook notifications — kept here so the web UI can change them at runtime
+    # via /api/settings without a server restart. notifier.py reads these via
+    # `import src.config as cfg; cfg.NOTIFY_*` so reload_config() takes effect.
+    ('NOTIFY_WEBHOOK_URL',     'NOTIFY_WEBHOOK_URL',     ''),
+    ('NOTIFY_WEBHOOK_METHOD',  'NOTIFY_WEBHOOK_METHOD',  'POST'),
+    ('NOTIFY_WEBHOOK_HEADERS', 'NOTIFY_WEBHOOK_HEADERS', ''),
+    ('NOTIFY_WEBHOOK_PAYLOAD', 'NOTIFY_WEBHOOK_PAYLOAD', ''),
+    ('NOTIFY_ON_SUCCESS',      'NOTIFY_ON_SUCCESS',      'true'),
+    ('NOTIFY_ON_FAILURE',      'NOTIFY_ON_FAILURE',      'true'),
+    ('NOTIFY_ON_INTERRUPTION', 'NOTIFY_ON_INTERRUPTION', 'false'),
+    ('NOTIFY_TIMEOUT_SECONDS', 'NOTIFY_TIMEOUT_SECONDS', '5'),
+    # Parallel translation default (web UI seeds its input from this and can
+    # save it back via /api/settings; reloadable so changes apply without a
+    # server restart).
+    ('PARALLEL_TRANSLATIONS', 'PARALLEL_TRANSLATIONS', '1'),
+    # Chunker budget. Reloadable so the web UI can change it without a restart:
+    # every runtime consumer resolves it lazily (text_processor.split_text_into_chunks,
+    # translate_file, refine_file) rather than snapshotting it at import.
+    ('MAX_TOKENS_PER_CHUNK', 'MAX_TOKENS_PER_CHUNK', '450'),
+    # Opt-in reasoning effort (empty = off). Reloadable so the web UI applies
+    # it to new jobs without a restart; empty string is normalised to None.
+    ('REASONING_EFFORT', 'REASONING_EFFORT', ''),
+)
+
+
+_NOTIFY_BOOL_ATTRS = {'NOTIFY_ON_SUCCESS', 'NOTIFY_ON_FAILURE', 'NOTIFY_ON_INTERRUPTION'}
+_NOTIFY_INT_ATTRS = {'NOTIFY_TIMEOUT_SECONDS'}
+_INT_ATTRS = {'PARALLEL_TRANSLATIONS', 'MAX_TOKENS_PER_CHUNK'}
+
+# Shorter keys are placeholders for local servers ("none", "lm-studio"), which
+# may legitimately appear inside another setting.
+_MIN_SECRET_CHARS = 16
+
+
+def _drop_settings_holding_api_keys(g):
+    """Reset a reloadable setting whose value contains a provider API key.
+
+    These settings are returned by the API or sent to the webhook, so none may
+    carry a key. The web UI refuses to store such a value; this also covers one
+    already present in .env.
+    """
+    secrets = {
+        part.strip()
+        for attr, _env_var, _default in _RELOADABLE_ENV_SETTINGS if attr.endswith('_API_KEY')
+        for part in re.split(r'[,\n]', g[attr] or '')
+        if len(part.strip()) >= _MIN_SECRET_CHARS
+    }
+    for attr, env_var, default in _RELOADABLE_ENV_SETTINGS:
+        value = g[attr]
+        if attr.endswith('_API_KEY') or not isinstance(value, str):
+            continue
+        if any(secret in value for secret in secrets):
+            _config_logger.warning(
+                "Ignoring %s: its value contains a provider API key. "
+                "Check this line in .env.", env_var)
+            os.environ.pop(env_var, None)
+            g[attr] = default or (None if attr == 'REASONING_EFFORT' else '')
+
+
+def operator_endpoints():
+    """LLM endpoints chosen by the operator, never by a web request.
+
+    Excludes the values /api/settings can write, unless the process environment
+    set them. API_ENDPOINT has no web setting, so it always qualifies.
+    """
+    return tuple(url for url in (
+        *_PROCESS_ENDPOINTS, os.getenv('API_ENDPOINT', ''), NIM_API_ENDPOINT,
+    ) if url)
+
+
+def _apply_reloadable_env_settings():
+    g = globals()
+    for attr, env_var, default in _RELOADABLE_ENV_SETTINGS:
+        raw = os.getenv(env_var, default)
+        if attr in _NOTIFY_BOOL_ATTRS:
+            g[attr] = str(raw).strip().lower() == 'true'
+        elif attr in _NOTIFY_INT_ATTRS or attr in _INT_ATTRS:
+            try:
+                g[attr] = int(raw)
+            except (TypeError, ValueError):
+                g[attr] = int(default)
+        elif attr == 'REASONING_EFFORT':
+            g[attr] = str(raw).strip() or None
+        else:
+            g[attr] = raw
+    _drop_settings_holding_api_keys(g)
+    # Legacy alias: API_ENDPOINT falls back to OLLAMA_API_ENDPOINT
+    g['API_ENDPOINT'] = os.getenv('API_ENDPOINT', g['OLLAMA_API_ENDPOINT'])
+
+
+_apply_reloadable_env_settings()
+
 PORT = int(os.getenv('PORT', '5000'))
-REQUEST_TIMEOUT = int(os.getenv('REQUEST_TIMEOUT', '900'))
+REQUEST_TIMEOUT = int(os.getenv('REQUEST_TIMEOUT', '300'))
 OLLAMA_NUM_CTX = int(os.getenv('OLLAMA_NUM_CTX', '4096'))
+
+# =============================================================================
+# PARALLEL TRANSLATION CONFIGURATION
+# =============================================================================
+# Number of chunks translated concurrently. Defaults to 1 (fully sequential,
+# byte-for-byte identical to the legacy behavior, including cross-chunk
+# translation context chaining). Values > 1 dispatch that many LLM requests at
+# once in ordered windows; the per-chunk "previous translation" context is
+# dropped in that mode, so each chunk is sent with no cross-chunk context at
+# all (the source text around a chunk is never part of the prompt).
+#
+# Only cloud providers benefit: a single local Ollama instance serializes
+# requests anyway, so resolve_parallel_workers() forces local providers back to
+# 1 regardless of this setting. See is_local_provider().
+# PARALLEL_TRANSLATIONS is set via _apply_reloadable_env_settings() (above) so
+# the web UI can change it at runtime through /api/settings.
+
+# Upper bound for the parallel worker count, both as a sanity cap and to keep
+# the web UI slider/CLI within a reasonable range. Cloud rate limits make very
+# high values counter-productive.
+MAX_PARALLEL_TRANSLATIONS = int(os.getenv('MAX_PARALLEL_TRANSLATIONS', '16'))
+
+# Extra hostnames the LLM endpoint validator accepts, comma-separated.
+# Deliberately not exposed through /api/settings: widening the allowlist from
+# the browser would reopen the credential-exfiltration path this guard closes.
+LLM_ENDPOINT_ALLOWLIST = tuple(
+    h.strip().lower() for h in os.getenv('LLM_ENDPOINT_ALLOWLIST', '').split(',') if h.strip()
+)
+
+# Providers that run on the user's own machine and serialize requests through a
+# single model instance. Parallel dispatch gives them no speedup and can
+# saturate the GPU, so the concurrency control is disabled for them.
+LOCAL_PROVIDERS = {'ollama'}
+
+
+def is_local_provider(provider: Optional[str]) -> bool:
+    """Return True for providers that run locally and serialize requests."""
+    return (provider or '').strip().lower() in LOCAL_PROVIDERS
+
+
+def resolve_parallel_workers(provider: Optional[str], requested: Optional[int] = None) -> int:
+    """Resolve the effective number of concurrent translation workers.
+
+    Local providers are always forced to 1 (no benefit, risk of saturation).
+    Cloud providers honor `requested` (falling back to PARALLEL_TRANSLATIONS),
+    clamped to the [1, MAX_PARALLEL_TRANSLATIONS] window.
+    """
+    if is_local_provider(provider):
+        return 1
+    if requested is None:
+        requested = PARALLEL_TRANSLATIONS
+    try:
+        requested = int(requested)
+    except (TypeError, ValueError):
+        requested = 1
+    return max(1, min(MAX_PARALLEL_TRANSLATIONS, requested))
+
+
+def warn_env_config_missing(provider=None, api_endpoint=None, model=None, port=None):
+    """Warn that no .env was found, listing the settings actually in effect.
+
+    Entrypoints call this after resolving their effective configuration (CLI
+    args for translate.py, config defaults for the web server), so the box
+    reflects what the run will really use instead of hardcoded defaults (#187).
+
+    No-op when a .env exists or when running as a frozen executable.
+    """
+    if not ENV_FILE_MISSING or _is_frozen:
+        return
+
+    provider = LLM_PROVIDER if provider is None else provider
+    api_endpoint = API_ENDPOINT if api_endpoint is None else api_endpoint
+    model = DEFAULT_MODEL if model is None else model
+    port = PORT if port is None else port
+
+    print("\n" + "=" * 70)
+    print("⚠️  WARNING: .env configuration file not found")
+    print("=" * 70)
+    print("\nThe application will run with the settings below, but you may want to")
+    print("save them to a .env file for your specific setup.\n")
+
+    if _env_example.exists():
+        print("📋 QUICK SETUP:")
+        print("   1. Copy the template: copy .env.example .env")
+        print("   2. Edit .env to match your configuration")
+        print("   3. Restart the application\n")
+    else:
+        print("📋 MANUAL SETUP:")
+        print(f"   1. Create a .env file in: {Path.cwd()}")
+        print("   2. Add your configuration (see documentation)")
+        print("   3. Restart the application\n")
+
+    print("🔧 SETTINGS BEING USED:")
+    print(f"   • API Endpoint: {api_endpoint}")
+    print(f"   • LLM Provider: {provider}")
+    print(f"   • Model: {model}")
+    print(f"   • Port: {port}")
+    print("\n💡 TIP: These settings are not persisted. Create a .env file to")
+    print("   keep them across runs.\n")
+    print("=" * 70)
+    print("Press Ctrl+C to stop and configure, or wait 5 seconds to continue...")
+    print("=" * 70 + "\n")
+
+    # Give user time to read and react
+    import time
+    try:
+        time.sleep(5)
+    except KeyboardInterrupt:
+        print("\n\n⏹️  Startup cancelled by user. Please configure .env and try again.\n")
+        sys.exit(0)
 
 # =============================================================================
 # THINKING MODEL CONFIGURATION
@@ -126,7 +327,72 @@ CONTROLLABLE_THINKING_MODELS = [
 
 # Legacy alias for backward compatibility
 THINKING_MODELS = UNCONTROLLABLE_THINKING_MODELS + CONTROLLABLE_THINKING_MODELS
-MAX_TRANSLATION_ATTEMPTS = int(os.getenv('MAX_TRANSLATION_ATTEMPTS', '2'))
+_max_retries_legacy = os.getenv('MAX_RETRIES')
+if _max_retries_legacy and not os.getenv('MAX_TRANSLATION_ATTEMPTS'):
+    print(
+        f"⚠️  MAX_RETRIES is not a recognized setting and was renamed to "
+        f"MAX_TRANSLATION_ATTEMPTS. Accepting MAX_RETRIES={_max_retries_legacy} "
+        f"for backward compatibility; please rename it in your .env."
+    )
+    try:
+        MAX_TRANSLATION_ATTEMPTS = int(_max_retries_legacy)
+    except ValueError:
+        MAX_TRANSLATION_ATTEMPTS = 2
+else:
+    MAX_TRANSLATION_ATTEMPTS = int(os.getenv('MAX_TRANSLATION_ATTEMPTS', '2'))
+
+# Sampling temperature sent with every request by the OpenAI-compatible
+# providers (OpenAI, NVIDIA NIM and local OpenAI-compatible servers), OpenRouter,
+# Mistral, DeepSeek, Poe, Gemini and LiteLLM. Lower values favor consistent
+# translations; higher values produce more variation. Exceptions: Ollama keeps
+# the sampling parameters of the model's Modelfile (thinking models ship tuned
+# values there, and low temperatures make them loop), and OpenRouter presets
+# carry their own. A model that rejects the parameter (some OpenAI reasoning
+# models) gets the request re-sent once without it.
+TEMPERATURE = float(os.getenv('TEMPERATURE', '0.3'))
+
+# REASONING_EFFORT (loaded by _apply_reloadable_env_settings, None when empty):
+# opt-in reasoning level for OpenRouter reasoning models and OpenAI GPT-5.5+.
+# Default empty = reasoning off where the model allows it, because reasoning
+# rarely helps translation and multiplies cost and time. Values from .env are
+# not restricted; only the web UI save path validates against the choices below.
+REASONING_EFFORT: str | None
+REASONING_EFFORT_CHOICES = ("low", "medium", "high")
+
+# Retry policy of every LLM request (see src/core/llm/policy.py). Transient
+# failures (timeouts, 5xx, connection errors) are retried up to
+# MAX_TRANSLATION_ATTEMPTS times, waiting RETRY_BASE_DELAY seconds before the
+# second attempt and RETRY_BACKOFF_FACTOR times longer before each next one
+# (capped at RETRY_MAX_DELAY), plus up to RETRY_JITTER of random extra so
+# parallel workers do not retry in lockstep. A web job's own timeout /
+# attempts / retry delay settings override these. HTTP 429 has its own budget
+# (key rotation never consumes an attempt).
+RETRY_BASE_DELAY = float(os.getenv('RETRY_BASE_DELAY', '2'))
+RETRY_BACKOFF_FACTOR = float(os.getenv('RETRY_BACKOFF_FACTOR', '2'))
+RETRY_MAX_DELAY = float(os.getenv('RETRY_MAX_DELAY', '30'))
+RETRY_JITTER = float(os.getenv('RETRY_JITTER', '0.25'))
+
+# Minimum seconds between the starts of two LLM requests to the same provider,
+# shared by every job and parallel worker in this process. Use a bit above
+# 60 / RPM (e.g. 6.5 for a 10 RPM quota). Retries count as requests. 0 disables
+# the pacing.
+REQUEST_INTERVAL = max(0.0, float(os.getenv('REQUEST_INTERVAL', '0')))
+
+# Gemini safety filter threshold applied to all four harm categories
+# (HARASSMENT, HATE_SPEECH, SEXUALLY_EXPLICIT, DANGEROUS_CONTENT). Default is
+# BLOCK_NONE because the tool is used to translate adult-themed novels where
+# Gemini's default MEDIUM threshold silently strips chunks and produces empty
+# responses. Users who want the default filter can set BLOCK_MEDIUM_AND_ABOVE.
+# Valid values: BLOCK_NONE, BLOCK_ONLY_HIGH, BLOCK_MEDIUM_AND_ABOVE,
+# BLOCK_LOW_AND_ABOVE, HARM_BLOCK_THRESHOLD_UNSPECIFIED.
+GEMINI_SAFETY_THRESHOLD = os.getenv('GEMINI_SAFETY_THRESHOLD', 'BLOCK_NONE')
+
+# Auto-pause on HTTP 429 rate limit
+# When True (default): translation pauses after retries are exhausted; user resumes manually.
+# When False: translation auto-resumes from the last checkpoint after waiting `retry_after`
+# seconds (or RATE_LIMIT_AUTO_RESUME_DELAY if no Retry-After header).
+AUTO_PAUSE_ON_RATE_LIMIT = os.getenv('AUTO_PAUSE_ON_RATE_LIMIT', 'true').lower() == 'true'
+RATE_LIMIT_AUTO_RESUME_DELAY = int(os.getenv('RATE_LIMIT_AUTO_RESUME_DELAY', '60'))
 
 # Adaptive context optimization settings
 # The new strategy starts at a small context and grows as needed based on actual token usage
@@ -150,8 +416,10 @@ MIN_CHUNK_SIZE = int(os.getenv("MIN_CHUNK_SIZE", "5"))
 MAX_CHUNK_SIZE = int(os.getenv("MAX_CHUNK_SIZE", "100"))
 
 # Token-based chunking configuration
-# All file types use token-based chunking with tiktoken for consistent chunk sizes
-MAX_TOKENS_PER_CHUNK = int(os.getenv('MAX_TOKENS_PER_CHUNK', '450'))
+# All file types use token-based chunking with tiktoken for consistent chunk sizes.
+# MAX_TOKENS_PER_CHUNK lives in _RELOADABLE_ENV_SETTINGS (see above) so the web UI
+# can change it at runtime; read it via `import src.config as cfg; cfg.MAX_TOKENS_PER_CHUNK`
+# or a function-local import to get the live value.
 SOFT_LIMIT_RATIO = float(os.getenv('SOFT_LIMIT_RATIO', '0.8'))
 
 # === Translation Buffer Configuration ===
@@ -162,38 +430,45 @@ peuvent être 2x plus longues que la source)"""
 TRANSLATION_TAG_OVERHEAD = 50
 """Tokens réservés pour les balises XML de traduction (<Translated>...</Translated>)"""
 
+try:
+    MAX_REFINE_RETRIES = max(0, int(os.getenv('MAX_REFINE_RETRIES', '1')))
+except ValueError:
+    MAX_REFINE_RETRIES = 1
+"""Re-prompts per chunk when the refinement pass corrupts placeholders, before
+falling back to the draft translation (0 disables the retry)"""
+
 # === Chunking Limits ===
 MIN_CHUNK_SIZE_TOKENS = 50
 """Taille minimale d'un chunk pour éviter la sur-fragmentation"""
 
 # LLM Provider configuration
-LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'ollama')  # 'ollama', 'gemini', 'openai', 'openrouter', 'mistral', 'deepseek', 'poe', 'nim', or 'mlx'
-GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.0-flash')
-OPENAI_API_KEY = os.getenv('OPENAI_API_KEY', '')
-
-# OpenRouter configuration (access to 200+ models)
-OPENROUTER_API_KEY = os.getenv('OPENROUTER_API_KEY', '')
-OPENROUTER_MODEL = os.getenv('OPENROUTER_MODEL', 'anthropic/claude-sonnet-4')
+# LLM_PROVIDER, GEMINI_*, OPENAI_*, OPENROUTER_API_KEY/MODEL, MISTRAL_API_KEY/MODEL,
+# DEEPSEEK_API_KEY/MODEL, POE_API_KEY/MODEL, NIM_API_KEY/MODEL are loaded via
+# _apply_reloadable_env_settings() so reload_config() can refresh them at runtime.
+# MLX_* (fork provider) is read directly below.
 OPENROUTER_API_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
-
-# Mistral AI configuration
-MISTRAL_API_KEY = os.getenv('MISTRAL_API_KEY', '')
-MISTRAL_MODEL = os.getenv('MISTRAL_MODEL', 'mistral-large-latest')
+# Many OpenRouter models reason by default (DeepSeek V4.x, Qwen 3.x), and the
+# reasoning tokens are billed as output. The provider sends OpenRouter's unified
+# `reasoning` parameter to turn it off, or to the lowest effort on models where
+# reasoning is mandatory, using the metadata /api/v1/models advertises.
+# Set to 'false' to keep each model's default reasoning.
+OPENROUTER_DISABLE_THINKING = os.getenv('OPENROUTER_DISABLE_THINKING', 'true').lower() == 'true'
 MISTRAL_API_ENDPOINT = os.getenv('MISTRAL_API_ENDPOINT', 'https://api.mistral.ai/v1/chat/completions')
-
-# DeepSeek configuration (Chinese LLM, very cost-effective)
-DEEPSEEK_API_KEY = os.getenv('DEEPSEEK_API_KEY', '')
-DEEPSEEK_MODEL = os.getenv('DEEPSEEK_MODEL', 'deepseek-chat')
 DEEPSEEK_API_ENDPOINT = os.getenv('DEEPSEEK_API_ENDPOINT', 'https://api.deepseek.com/chat/completions')
-
-# Poe configuration (access to Claude, GPT, Gemini, Llama, Grok via single API)
-POE_API_KEY = os.getenv('POE_API_KEY', '')
-POE_MODEL = os.getenv('POE_MODEL', 'Claude-Sonnet-4')
+# DeepSeek V4 models (deepseek-v4-flash, deepseek-v4-pro) enable thinking by default,
+# wasting ~10-25x tokens on translation. Set to 'false' to keep thinking enabled.
+DEEPSEEK_DISABLE_THINKING = os.getenv('DEEPSEEK_DISABLE_THINKING', 'true').lower() == 'true'
 POE_API_ENDPOINT = os.getenv('POE_API_ENDPOINT', 'https://api.poe.com/v1/chat/completions')
-# NVIDIA NIM configuration (hosted cloud API for Llama, Mistral, and other models)
-NIM_API_KEY = os.getenv('NIM_API_KEY', '')
-NIM_MODEL = os.getenv('NIM_MODEL', 'meta/llama-3.1-8b-instruct')
+# Most Poe bots reason by default (gemini-3.6-flash: thinking_level=medium,
+# grok-4.5 / kimi-k3: reasoning_effort=high, glm-5.x: enable_thinking=true),
+# which burns output tokens translation never uses. The provider asks each bot
+# for its lowest reasoning setting, using the schema /v1/models advertises.
+# Set to 'false' to keep reasoning enabled.
+POE_DISABLE_THINKING = os.getenv('POE_DISABLE_THINKING', 'true').lower() == 'true'
+# Some Poe bots search the web by default (gemini-3.6-flash, grok-4.5), which
+# inflates the prompt of every chunk with results a self-contained book never
+# needs. Set to 'false' to allow retrieval.
+POE_DISABLE_WEB_SEARCH = os.getenv('POE_DISABLE_WEB_SEARCH', 'true').lower() == 'true'
 NIM_API_ENDPOINT = os.getenv('NIM_API_ENDPOINT', 'https://integrate.api.nvidia.com/v1/chat/completions')
 
 # MLX configuration (Apple Silicon MLX framework - OpenAI compatible)
@@ -204,16 +479,50 @@ MLX_MODEL = os.getenv('MLX_MODEL', 'mlx-community/translategemma-12b-it-4bit')
 MLX_API_ENDPOINT = os.getenv('MLX_API_ENDPOINT', 'http://localhost:8080/v1/chat/completions')
 
 # SRT-specific configuration
-SRT_LINES_PER_BLOCK = int(os.getenv('SRT_LINES_PER_BLOCK', '5'))
-SRT_MAX_CHARS_PER_BLOCK = int(os.getenv('SRT_MAX_CHARS_PER_BLOCK', '500'))
+# Single knob for both translate and refine: every SRT block sent to the
+# LLM contains exactly SRT_LINES_PER_BLOCK subtitles (no char cap). Keeping
+# block sizes predictable makes [N] marker accounting reliable across the
+# whole file. Lower it for tiny models (e.g. 5 for 4B params), raise it
+# for large-context models that handle long structured outputs well.
+SRT_LINES_PER_BLOCK = int(os.getenv('SRT_LINES_PER_BLOCK', '10'))
+
+# Retries when a translated unit fails the adapter's structural validation
+# (e.g. an SRT block whose LLM response is missing [N] index markers).
+# Each retry reinforces the prompt with the exact missing markers.
+# Total attempts = 1 + this value. After exhaustion the unit keeps its
+# best-effort content and is marked failed (job ends 'partial', retryable).
+UNIT_VALIDATION_RETRIES = int(os.getenv('UNIT_VALIDATION_RETRIES', '2'))
+
+# Completeness check for plain-text units (TXT). A translation whose token count
+# falls below this ratio of the source's is treated as incomplete (the model
+# skipped or summarized part of the chunk) and goes through the same
+# retry-then-fail path as other validation failures. Deliberately loose: token
+# ratios vary by script (Thai or Korean into English can land near 0.3), and it
+# only has to catch whole passages going missing. Set to 0 to disable.
+MIN_TRANSLATION_LENGTH_RATIO = float(os.getenv('MIN_TRANSLATION_LENGTH_RATIO', '0.25'))
+# Units whose source is shorter than this (in tokens) are not ratio-checked:
+# headings and one-liners legitimately change length a lot.
+MIN_TOKENS_FOR_LENGTH_CHECK = int(os.getenv('MIN_TOKENS_FOR_LENGTH_CHECK', '100'))
+
+# Write every raw LLM response (before tag extraction) to
+# data/raw_responses/<translation_id>.jsonl, one JSON object per LLM call.
+# Lets you tell whether an odd word was already in the model's output or was
+# introduced later. TXT and SRT jobs only. Off by default: the file holds the
+# full model output, reasoning included, and grows with the book.
+SAVE_RAW_LLM_RESPONSES = os.getenv('SAVE_RAW_LLM_RESPONSES', 'false').lower() == 'true'
 
 # Translation Attribution
-# This adds a discrete attribution to your translations (metadata for EPUB, footer for TXT, comment for SRT)
+# This adds a discrete attribution to your translations (metadata and end page for EPUB, footer for TXT, comment for SRT)
 # Please consider keeping this enabled to support the project and help others discover this free tool!
 # The attribution is non-intrusive and placed at the end of files. Thank you for your support!
 ATTRIBUTION_ENABLED = os.getenv('ATTRIBUTION_ENABLED', os.getenv('SIGNATURE_ENABLED', 'true')).lower() == 'true'
 GENERATOR_NAME = "TranslateBook with LLM (TBL)"
 GENERATOR_SOURCE = "https://github.com/hydropix/TranslateBookWithLLM"
+
+# When enabled, translated EPUBs get a short attribution page appended to the end
+# of the spine, in addition to the OPF metadata. Requires ATTRIBUTION_ENABLED:
+# turning the master switch off disables the page too.
+ATTRIBUTION_PAGE_ENABLED = os.getenv('ATTRIBUTION_PAGE_ENABLED', 'true').lower() == 'true'
 METADATA_VERSION = "1.0"
 
 # Default languages from environment (optional)
@@ -222,27 +531,56 @@ METADATA_VERSION = "1.0"
 DEFAULT_SOURCE_LANGUAGE = os.getenv('DEFAULT_SOURCE_LANGUAGE', '')  # Empty = auto-detect
 DEFAULT_TARGET_LANGUAGE = os.getenv('DEFAULT_TARGET_LANGUAGE', '')  # Empty = use browser language
 
-# ============================================================================
-# PROMPT OPTIONS CONFIGURATION
-# ============================================================================
-# These options control which optional sections are included in the system prompt.
-# Each option can be enabled/disabled via the web interface or CLI.
-
-# Technical Content Preservation (always enabled)
-# Automatically detects and preserves code, paths, URLs, formulas, etc.
-# This is always active as it has no negative impact on literary texts.
-PROMPT_PRESERVE_TECHNICAL_CONTENT = True
-
 # Server configuration
 HOST = os.getenv('HOST', '127.0.0.1')
-OUTPUT_DIR = os.getenv('OUTPUT_DIR', 'translated_files')
+# DNS-rebinding protection (src/api/host_guard.py): extra Host header values the
+# server accepts, comma-separated, optional port (e.g. "translate.example.com,nas.lan:5000").
+# Loopback names are always accepted. Enforced whenever HOST is a loopback address,
+# and also on a non-loopback bind (0.0.0.0) as soon as it is set; left unset there,
+# only local-network names and private addresses are accepted.
+ALLOWED_HOSTS = os.getenv('ALLOWED_HOSTS', '')
+# Resolve OUTPUT_DIR to an absolute path so downstream code (file listing, writes,
+# checkpoints) is independent of any later cwd change. A relative value still
+# anchors to the cwd at config-load time, which matches the previous behavior
+# (os.makedirs was already cwd-relative). The PyInstaller launcher chdir's to its
+# data folder before this module is imported, so .exe behavior is preserved.
+OUTPUT_DIR = str(Path(os.getenv('OUTPUT_DIR', 'translated_files')).expanduser().resolve())
 
 # Output filename pattern
 # Placeholders: {originalName}, {targetLang}, {sourceLang}, {model}, {date}, {datetime}, {ext}
-OUTPUT_FILENAME_PATTERN = os.getenv('OUTPUT_FILENAME_PATTERN', '{originalName} ({targetLang}).{ext}')
+# OUTPUT_FILENAME_PATTERN is loaded via _apply_reloadable_env_settings()
+
+# =============================================================================
+# WEBHOOK NOTIFICATIONS
+# =============================================================================
+# Send an HTTP request to an arbitrary webhook (gotify, ntfy, Discord, Slack,
+# Healthchecks, custom curl-like endpoint) when a translation reaches a
+# terminal state. Disabled by default; set NOTIFY_WEBHOOK_URL to enable.
+#
+# Loaded via _apply_reloadable_env_settings() so the web UI can edit them at
+# runtime via /api/settings (reload_config() refreshes them without restart).
+# notifier.py reads them with `import src.config as cfg; cfg.NOTIFY_*`.
 
 # Debug mode (reload after .env is loaded)
 DEBUG_MODE = os.getenv('DEBUG_MODE', 'false').lower() == 'true'
+
+
+def reload_config():
+    """Re-read .env and refresh runtime-mutable settings.
+
+    Call this after the web UI saves to .env so subsequent reads of
+    src.config.X (e.g. from config_routes.py) reflect the new values
+    without restarting the server.
+
+    Only settings listed in _RELOADABLE_ENV_SETTINGS are refreshed.
+    Static settings (chunk sizes, namespaces, prompts) and modules that
+    did `from src.config import X` snapshot at import time and are not
+    affected — read via `import src.config as cfg; cfg.X` for live values.
+    """
+    load_dotenv(_env_file, override=True)
+    _apply_reloadable_env_settings()
+    if _debug_mode or os.getenv('DEBUG_MODE', 'false').lower() == 'true':
+        _config_logger.debug("📋 Configuration reloaded from .env")
 
 # Log loaded configuration in debug mode
 if DEBUG_MODE or _debug_mode:
@@ -299,13 +637,6 @@ PLACEHOLDER_SUFFIX = "]"
 PLACEHOLDER_PATTERN = r'\[id(\d+)\]'
 """Regex pattern for placeholders (e.g., [id0])"""
 
-# Placeholder validation retries (0 = disabled, skip retry and use fallback immediately)
-MAX_PLACEHOLDER_RETRIES = 0
-"""Placeholder validation retries (0 = disabled, fall back to source text immediately)"""
-
-MAX_PLACEHOLDER_CORRECTION_ATTEMPTS = 0
-"""LLM correction attempts for malformed placeholders (0 = skip correction phase entirely)"""
-
 # =============================================================================
 # TOKEN ALIGNMENT FALLBACK CONFIGURATION (Phase 2)
 # =============================================================================
@@ -314,6 +645,31 @@ MAX_PLACEHOLDER_CORRECTION_ATTEMPTS = 0
 
 EPUB_TOKEN_ALIGNMENT_ENABLED = os.getenv('EPUB_TOKEN_ALIGNMENT_ENABLED', 'true').lower() == 'true'
 """Enable token alignment fallback for EPUB translation (Phase 2)"""
+
+SOURCE_RESIDUE_CHECK_ENABLED = os.getenv('SOURCE_RESIDUE_CHECK_ENABLED', 'true').lower() == 'true'
+"""Check every translated chunk for text left in the source language (issue #270).
+
+A chunk that still holds a long run of a script only the source language uses,
+or that comes back identical to its source, is retried once with a stricter
+prompt. If a non-Latin source script is still left after that retry, the chunk
+is recorded as untranslated so a resume or a repair pass retries it; an echo or
+leftover Latin text is accepted after the retry, since it is often legitimate
+(bibliographies, names, code, quotations). Set to false to accept every answer
+as before."""
+
+EPUB_SCRIPT_NORMALIZATION_ENABLED = os.getenv(
+    'EPUB_SCRIPT_NORMALIZATION_ENABLED', 'true').lower() == 'true'
+"""Enable source-script (CJK) typography normalization for translated EPUBs:
+rewrites CJK font stacks/indent/leading/writing-mode in stylesheets and inline
+styles, and drops reader-specific font-override OPF metas, when translating a
+CJK-authored EPUB to a non-CJK target (src/core/epub/cjk_typography.py)."""
+
+EPUB_TRANSLATE_METADATA_ENABLED = os.getenv(
+    'EPUB_TRANSLATE_METADATA_ENABLED', 'true').lower() == 'true'
+"""Enable packaging-metadata localization for translated EPUBs: one extra LLM
+call per book translates dc:title and dc:description, and the translated title
+is propagated to every NCX docTitle (src/core/epub/metadata_translator.py).
+dc:creator is never touched."""
 
 EPUB_TOKEN_ALIGNMENT_METHOD = os.getenv('EPUB_TOKEN_ALIGNMENT_METHOD', 'proportional')
 """
@@ -384,6 +740,15 @@ def detect_format_from_placeholder(sample_placeholder: str) -> str:
 
 # Sentence terminators
 SENTENCE_TERMINATORS = tuple(list(".!?") + ['."', '?"', '!"', '."', ".'", "?'", "!'", ":", ".)"])
+# Full-width CJK terminators (Chinese, Japanese), with the closing quotes that
+# commonly follow them. Without these a CJK paragraph never splits at sentence
+# level and an oversized paragraph is sent to the LLM as one huge chunk.
+SENTENCE_TERMINATORS = SENTENCE_TERMINATORS + (
+    "。", "！", "？",                      # 。 ！ ？
+    "。”", "！”", "？”",  # 。” ！” ？”
+    "。」", "！」", "？」",  # 。」 ！」 ？」
+    "。』", "！』", "？』",  # 。』 ！』 ？』
+)
 
 # EPUB-specific configuration
 NAMESPACES = {
@@ -428,41 +793,47 @@ MODEL_FAMILY_CONTEXT_DEFAULTS = {
 DEFAULT_CONTEXT_FALLBACK = 2048
 
 
+def _live(name: str):
+    """Dataclass default resolved at instantiation from this module's globals."""
+    return field(default_factory=lambda: globals()[name])
+
+
 @dataclass
 class TranslationConfig:
-    """Unified configuration for both CLI and web interfaces"""
-    
+    """Unified configuration for both CLI and web interfaces.
+
+    Defaults that come from settings are resolved when an instance is
+    created, from the current module globals, so values refreshed by
+    reload_config() (or patched in tests) reach new instances.
+    """
+
     # Core settings
-    source_language: str = DEFAULT_SOURCE_LANGUAGE
-    target_language: str = DEFAULT_TARGET_LANGUAGE
-    model: str = DEFAULT_MODEL
-    api_endpoint: str = API_ENDPOINT
-    
-    # LLM Provider settings
-    llm_provider: str = LLM_PROVIDER
-    gemini_api_key: str = GEMINI_API_KEY
-    openai_api_key: str = OPENAI_API_KEY
-    openrouter_api_key: str = OPENROUTER_API_KEY
-    mistral_api_key: str = MISTRAL_API_KEY
-    deepseek_api_key: str = DEEPSEEK_API_KEY
-    poe_api_key: str = POE_API_KEY
-    nim_api_key: str = NIM_API_KEY
-    mlx_api_key: str = os.getenv('MLX_API_KEY', '')
+    source_language: str = _live('DEFAULT_SOURCE_LANGUAGE')
+    target_language: str = _live('DEFAULT_TARGET_LANGUAGE')
+    model: str = _live('DEFAULT_MODEL')
+    api_endpoint: str = _live('API_ENDPOINT')
+
+    # LLM Provider settings (credentials live in ProviderConfig)
+    llm_provider: str = _live('LLM_PROVIDER')
 
     # LLM parameters
-    timeout: int = REQUEST_TIMEOUT
-    max_attempts: int = MAX_TRANSLATION_ATTEMPTS
+    timeout: int = _live('REQUEST_TIMEOUT')
+    max_attempts: int = _live('MAX_TRANSLATION_ATTEMPTS')
     retry_delay: int = 2  # Fixed retry delay in seconds
-    context_window: int = OLLAMA_NUM_CTX
+    context_window: int = _live('OLLAMA_NUM_CTX')
 
     # Context optimization
-    auto_adjust_context: bool = AUTO_ADJUST_CONTEXT
-    min_chunk_size: int = MIN_CHUNK_SIZE
-    max_chunk_size: int = MAX_CHUNK_SIZE
+    auto_adjust_context: bool = _live('AUTO_ADJUST_CONTEXT')
+    min_chunk_size: int = _live('MIN_CHUNK_SIZE')
+    max_chunk_size: int = _live('MAX_CHUNK_SIZE')
 
     # Token-based chunking
-    max_tokens_per_chunk: int = MAX_TOKENS_PER_CHUNK
-    soft_limit_ratio: float = SOFT_LIMIT_RATIO
+    max_tokens_per_chunk: int = _live('MAX_TOKENS_PER_CHUNK')
+    soft_limit_ratio: float = _live('SOFT_LIMIT_RATIO')
+
+    # Parallel translation (concurrent chunks). Effective value is resolved at
+    # run time via resolve_parallel_workers() so local providers stay at 1.
+    parallel_workers: int = _live('PARALLEL_TRANSLATIONS')
 
     # Interface-specific
     interface_type: str = "cli"  # or "web"
@@ -476,25 +847,37 @@ class TranslationConfig:
             source_language=args.source_lang,
             target_language=args.target_lang,
             model=args.model,
-            api_endpoint=args.api_endpoint,
+            api_endpoint=getattr(args, "api_endpoint", None) or API_ENDPOINT,
             interface_type="cli",
             enable_colors=not args.no_color,
             llm_provider=getattr(args, 'provider', LLM_PROVIDER),
-            gemini_api_key=getattr(args, 'gemini_api_key', GEMINI_API_KEY),
-            openai_api_key=getattr(args, 'openai_api_key', OPENAI_API_KEY),
-            openrouter_api_key=getattr(args, 'openrouter_api_key', OPENROUTER_API_KEY),
-            mistral_api_key=getattr(args, 'mistral_api_key', MISTRAL_API_KEY),
-            deepseek_api_key=getattr(args, 'deepseek_api_key', DEEPSEEK_API_KEY),
-            poe_api_key=getattr(args, 'poe_api_key', POE_API_KEY),
-            nim_api_key=getattr(args, 'nim_api_key', NIM_API_KEY),
-            mlx_api_key=getattr(args, 'mlx_api_key', os.getenv('MLX_API_KEY', '')),
             max_tokens_per_chunk=getattr(args, 'max_tokens_per_chunk', MAX_TOKENS_PER_CHUNK),
-            soft_limit_ratio=getattr(args, 'soft_limit_ratio', SOFT_LIMIT_RATIO)
+            soft_limit_ratio=getattr(args, 'soft_limit_ratio', SOFT_LIMIT_RATIO),
+            parallel_workers=getattr(args, 'parallel', PARALLEL_TRANSLATIONS)
         )
 
     @classmethod
     def from_web_request(cls, request_data: dict) -> 'TranslationConfig':
         """Create config from web request data"""
+        # Floor the chunker budget at MIN_CHUNK_SIZE_TOKENS to avoid
+        # over-fragmentation. There is no upper bound: the usable ceiling depends
+        # on the provider's context window and on how well the model holds a long
+        # passage together, so it is the user's call. Falls back to the .env
+        # default if the field is absent or malformed.
+        try:
+            requested_max_tokens = int(request_data.get('max_tokens_per_chunk', MAX_TOKENS_PER_CHUNK))
+            clamped_max_tokens = max(MIN_CHUNK_SIZE_TOKENS, requested_max_tokens)
+        except (TypeError, ValueError):
+            clamped_max_tokens = MAX_TOKENS_PER_CHUNK
+
+        # Clamp parallel workers to [1, MAX_PARALLEL_TRANSLATIONS], falling back
+        # to the .env default when absent or malformed.
+        try:
+            requested_workers = int(request_data.get('parallel_workers', PARALLEL_TRANSLATIONS))
+            clamped_workers = max(1, min(MAX_PARALLEL_TRANSLATIONS, requested_workers))
+        except (TypeError, ValueError):
+            clamped_workers = PARALLEL_TRANSLATIONS
+
         return cls(
             source_language=request_data.get('source_language', DEFAULT_SOURCE_LANGUAGE),
             target_language=request_data.get('target_language', DEFAULT_TARGET_LANGUAGE),
@@ -510,25 +893,13 @@ class TranslationConfig:
             interface_type="web",
             enable_interruption=True,
             llm_provider=request_data.get('llm_provider', LLM_PROVIDER),
-            gemini_api_key=request_data.get('gemini_api_key', GEMINI_API_KEY),
-            openai_api_key=request_data.get('openai_api_key', OPENAI_API_KEY),
-            openrouter_api_key=request_data.get('openrouter_api_key', OPENROUTER_API_KEY),
-            mistral_api_key=request_data.get('mistral_api_key', MISTRAL_API_KEY),
-            deepseek_api_key=request_data.get('deepseek_api_key', DEEPSEEK_API_KEY),
-            poe_api_key=request_data.get('poe_api_key', POE_API_KEY),
-            nim_api_key=request_data.get('nim_api_key', NIM_API_KEY),
-            mlx_api_key=request_data.get('mlx_api_key', os.getenv('MLX_API_KEY', '')),
-            max_tokens_per_chunk=request_data.get('max_tokens_per_chunk', MAX_TOKENS_PER_CHUNK),
-            soft_limit_ratio=request_data.get('soft_limit_ratio', SOFT_LIMIT_RATIO)
+            max_tokens_per_chunk=clamped_max_tokens,
+            soft_limit_ratio=request_data.get('soft_limit_ratio', SOFT_LIMIT_RATIO),
+            parallel_workers=clamped_workers
         )
 
     def to_dict(self) -> dict:
-        """Convert to dictionary for serialization, masking API keys"""
-
-        def _mask_key(key: str) -> str:
-            if not key or len(key) < 8:
-                return '***' if key else ''
-            return f'***{key[-4:]}'
+        """Convert to dictionary for serialization"""
 
         return {
             'source_language': self.source_language,
@@ -540,16 +911,9 @@ class TranslationConfig:
             'retry_delay': self.retry_delay,
             'context_window': self.context_window,
             'llm_provider': self.llm_provider,
-            'gemini_api_key': _mask_key(self.gemini_api_key),
-            'openai_api_key': _mask_key(self.openai_api_key),
-            'openrouter_api_key': _mask_key(self.openrouter_api_key),
-            'mistral_api_key': _mask_key(self.mistral_api_key),
-            'deepseek_api_key': _mask_key(self.deepseek_api_key),
-            'poe_api_key': _mask_key(self.poe_api_key),
-            'nim_api_key': _mask_key(self.nim_api_key),
-            'mlx_api_key': _mask_key(self.mlx_api_key),
             'max_tokens_per_chunk': self.max_tokens_per_chunk,
-            'soft_limit_ratio': self.soft_limit_ratio
+            'soft_limit_ratio': self.soft_limit_ratio,
+            'parallel_workers': self.parallel_workers
         }
 
 

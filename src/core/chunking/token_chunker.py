@@ -4,11 +4,89 @@ Token-based text chunking with natural boundary preservation.
 This module provides intelligent text chunking based on token counts
 using tiktoken, while respecting natural text boundaries (paragraphs and sentences).
 """
+import logging
+import math
 import re
-from typing import List, Dict
-import tiktoken
+import threading
+from typing import List, Dict, Optional
 
 from src.config import SENTENCE_TERMINATORS
+
+logger = logging.getLogger(__name__)
+
+_ENCODING_NAME = "cl100k_base"
+_encoder = None
+_encoder_failed = False
+_encoder_lock = threading.Lock()
+
+# Scripts where one character is roughly one token (or more) for cl100k_base:
+# CJK ideographs, kana, Hangul, and the fullwidth/CJK punctuation blocks.
+_DENSE_SCRIPT_RE = re.compile(
+    r'[　-ヿ㐀-䶿一-鿿가-힣'
+    r'ᄀ-ᇿ豈-﫿＀-￯]'
+)
+
+
+def get_encoder():
+    """Return the shared tiktoken encoder, or None if it cannot be loaded.
+
+    tiktoken downloads the encoding file on first use. Offline, behind a
+    firewall, or in a build that did not bundle the file, that download fails
+    (#339). The failure is logged once and cached, and callers fall back to
+    an approximate count instead of aborting the translation.
+    """
+    global _encoder, _encoder_failed
+    if _encoder is not None or _encoder_failed:
+        return _encoder
+    with _encoder_lock:
+        if _encoder is not None or _encoder_failed:
+            return _encoder
+        try:
+            import tiktoken
+            _encoder = tiktoken.get_encoding(_ENCODING_NAME)
+        except Exception as e:
+            _encoder_failed = True
+            logger.warning(
+                "Could not load the tiktoken '%s' encoding (%s). Token counts "
+                "will be approximated from character counts. To get exact "
+                "counts offline, set TIKTOKEN_CACHE_DIR to a folder holding "
+                "the encoding file.", _ENCODING_NAME, e
+            )
+    return _encoder
+
+
+def approximate_token_count(text: str) -> int:
+    """Estimate cl100k_base tokens without the encoder.
+
+    Dense scripts (CJK, kana, Hangul) count one token per character; other
+    text counts one token per ~3.5 characters, slightly pessimistic for
+    Latin text so chunks stay under the configured limit.
+    """
+    if not text:
+        return 0
+    dense = len(_DENSE_SCRIPT_RE.findall(text))
+    other = len(text) - dense
+    return dense + math.ceil(other / 3.5)
+
+
+def count_tokens(text: str) -> int:
+    """Count tokens with the same encoding the chunker sizes chunks with."""
+    if not text:
+        return 0
+    encoder = get_encoder()
+    if encoder is None:
+        return approximate_token_count(text)
+    return len(encoder.encode(text))
+
+
+def _chunk(text: str, join_before: str) -> Dict[str, str]:
+    """Build a raw chunk record.
+
+    `join_before` is the separator that re-attaches this chunk to the previous
+    one, so reassembly can tell a paragraph boundary from a sentence-level split
+    inside a single source paragraph.
+    """
+    return {"text": text, "join_before": join_before}
 
 
 class TokenChunker:
@@ -29,7 +107,7 @@ class TokenChunker:
         """
         self.max_tokens = max_tokens
         self.soft_limit = int(max_tokens * soft_limit_ratio)
-        self.encoder = tiktoken.get_encoding("cl100k_base")
+        self.encoder: Optional[object] = get_encoder()
 
     def count_tokens(self, text: str) -> int:
         """
@@ -43,6 +121,8 @@ class TokenChunker:
         """
         if not text:
             return 0
+        if self.encoder is None:
+            return approximate_token_count(text)
         return len(self.encoder.encode(text))
 
     def split_into_paragraphs(self, text: str) -> List[str]:
@@ -98,16 +178,55 @@ class TokenChunker:
 
         return sentences
 
-    def _chunk_units(self, units: List[str], separator: str = "\n\n") -> List[str]:
+    @staticmethod
+    def split_paragraph_into_lines(paragraph: str) -> List[str]:
+        """
+        Split a block on single newlines, dropping blank lines.
+
+        Many plain-text books (most Chinese web novels among them) put one
+        paragraph per line with no blank line in between, so the blank-line
+        split sees the whole file, or whole chapters, as a single paragraph.
+
+        Args:
+            paragraph: Input text block
+
+        Returns:
+            List of non-empty lines, trailing whitespace removed
+        """
+        return [line.rstrip() for line in paragraph.split('\n') if line.strip()]
+
+    def _edge_context(self, chunk_text: str, last: bool) -> str:
+        """
+        Return the last (or first) paragraph of a chunk, for use as context.
+
+        Falls back to the last (or first) line when the chunk has no blank
+        lines, so a line-split chunk does not hand its whole body over as
+        context to its neighbour.
+        """
+        paragraphs = self.split_into_paragraphs(chunk_text)
+        if not paragraphs:
+            return ""
+        edge = paragraphs[-1] if last else paragraphs[0]
+        lines = self.split_paragraph_into_lines(edge)
+        if len(lines) > 1:
+            return lines[-1] if last else lines[0]
+        return edge
+
+    def _chunk_units(self, units: List[str], separator: str = "\n\n") -> List[Dict[str, str]]:
         """
         Chunk a list of text units (paragraphs or sentences) into appropriately sized chunks.
+
+        Each item is {"text": <chunk text>, "join_before": <separator that
+        re-attaches this chunk to the previous one>}. `join_before` on the first
+        item of the returned list is the caller's `separator` and is ignored by
+        the top-level caller.
 
         Args:
             units: List of text units to chunk
             separator: Separator to use when joining units
 
         Returns:
-            List of chunk strings
+            List of {"text", "join_before"} dictionaries
         """
         # Minimum chunk size threshold - chunks smaller than this will be merged
         # with adjacent content rather than saved separately
@@ -131,39 +250,55 @@ class TokenChunker:
                     current_tokens = 0
                 elif current_units:
                     # Current chunk is big enough, save it
-                    chunks.append(separator.join(current_units))
+                    chunks.append(_chunk(separator.join(current_units), separator))
                     current_units = []
                     current_tokens = 0
 
-                # If it's a paragraph, try splitting into sentences
-                sentences = self.split_paragraph_into_sentences(unit)
-                if len(sentences) > 1:
-                    # Recursively chunk sentences
-                    sentence_chunks = self._chunk_units(sentences, separator=" ")
+                # Split the oversized unit: on single newlines first when it
+                # has several lines (one-paragraph-per-line files), otherwise
+                # into sentences. Sub-chunks carry the inner separator as
+                # join_before, so reassembly restores line breaks for the
+                # former and keeps the paragraph whole for the latter.
+                lines = self.split_paragraph_into_lines(unit)
+                if len(lines) > 1:
+                    sub_units, sub_separator = lines, "\n"
+                else:
+                    sub_units, sub_separator = self.split_paragraph_into_sentences(unit), " "
+                if len(sub_units) > 1:
+                    sentence_chunks = self._chunk_units(sub_units, separator=sub_separator)
 
                     # Prepend small prefix to first sentence chunk if exists
                     if prefix_units and sentence_chunks:
                         prefix_text = separator.join(prefix_units)
                         prefix_tokens = self.count_tokens(prefix_text)
-                        first_chunk_tokens = self.count_tokens(sentence_chunks[0])
+                        first_chunk_tokens = self.count_tokens(sentence_chunks[0]["text"])
 
                         # Only merge if combined size is reasonable
                         if prefix_tokens + first_chunk_tokens <= self.max_tokens:
-                            sentence_chunks[0] = prefix_text + separator + sentence_chunks[0]
+                            sentence_chunks[0]["text"] = (
+                                prefix_text + separator + sentence_chunks[0]["text"]
+                            )
                         else:
                             # Prefix too big, save it separately
-                            chunks.append(prefix_text)
+                            chunks.append(_chunk(prefix_text, separator))
                     elif prefix_units:
                         # No sentence chunks but have prefix
-                        chunks.append(separator.join(prefix_units))
+                        chunks.append(_chunk(separator.join(prefix_units), separator))
+
+                    if sentence_chunks:
+                        # The run starts a new paragraph relative to whatever
+                        # preceded it; only chunks 2..n are continuations.
+                        sentence_chunks[0]["join_before"] = separator
 
                     chunks.extend(sentence_chunks)
                 else:
                     # Can't split further, prepend prefix if any
                     if prefix_units:
-                        chunks.append(separator.join(prefix_units) + separator + unit)
+                        chunks.append(
+                            _chunk(separator.join(prefix_units) + separator + unit, separator)
+                        )
                     else:
-                        chunks.append(unit)
+                        chunks.append(_chunk(unit, separator))
                 continue
 
             # Check if adding this unit would exceed limits
@@ -175,13 +310,13 @@ class TokenChunker:
             # If we're past soft limit, check if we should start a new chunk
             if current_tokens >= self.soft_limit and potential_tokens > self.max_tokens:
                 # Save current chunk and start new one
-                chunks.append(separator.join(current_units))
+                chunks.append(_chunk(separator.join(current_units), separator))
                 current_units = [unit]
                 current_tokens = unit_tokens
             elif potential_tokens > self.max_tokens:
                 # Would exceed hard limit, start new chunk
                 if current_units:
-                    chunks.append(separator.join(current_units))
+                    chunks.append(_chunk(separator.join(current_units), separator))
                 current_units = [unit]
                 current_tokens = unit_tokens
             else:
@@ -191,7 +326,7 @@ class TokenChunker:
 
         # Don't forget the last chunk
         if current_units:
-            chunks.append(separator.join(current_units))
+            chunks.append(_chunk(separator.join(current_units), separator))
 
         return chunks
 
@@ -214,6 +349,8 @@ class TokenChunker:
             - context_before: Last paragraph of previous chunk (for context)
             - main_content: Main content to translate
             - context_after: First paragraph of next chunk (for context)
+            - join_with: Separator that re-attaches this chunk to the previous
+              one on reassembly ("" for the first chunk)
         """
         if not text or not text.strip():
             return []
@@ -233,25 +370,26 @@ class TokenChunker:
         # Build structured chunks with context
         structured_chunks = []
 
-        for i, chunk_content in enumerate(raw_chunks):
+        for i, raw_chunk in enumerate(raw_chunks):
+            chunk_content = raw_chunk["text"]
+
             # Context before: last part of previous chunk
             if i > 0:
-                prev_paragraphs = self.split_into_paragraphs(raw_chunks[i - 1])
-                context_before = prev_paragraphs[-1] if prev_paragraphs else ""
+                context_before = self._edge_context(raw_chunks[i - 1]["text"], last=True)
             else:
                 context_before = ""
 
             # Context after: first part of next chunk
             if i < len(raw_chunks) - 1:
-                next_paragraphs = self.split_into_paragraphs(raw_chunks[i + 1])
-                context_after = next_paragraphs[0] if next_paragraphs else ""
+                context_after = self._edge_context(raw_chunks[i + 1]["text"], last=False)
             else:
                 context_after = ""
 
             structured_chunks.append({
                 "context_before": context_before,
                 "main_content": chunk_content,
-                "context_after": context_after
+                "context_after": context_after,
+                "join_with": "" if i == 0 else raw_chunk["join_before"]
             })
 
         return structured_chunks

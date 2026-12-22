@@ -10,10 +10,30 @@
  */
 
 import { DomHelpers } from './dom-helpers.js';
+import { t } from '../i18n/i18n.js';
+
+// Stand-in for the user's typed value while splitting the localized
+// "Press Enter to use ..." sentence, so the value itself can be inserted as a
+// text node (never as HTML) inside its styled `.custom-value` span.
+const CUSTOM_VALUE_MARKER = '\u0001CUSTOM_VALUE\u0001';
 
 /**
  * SearchableSelect class
  */
+/**
+ * A value-less option that only says "loading" or "enter a key first". These
+ * are identified by their i18n key, not their text, so the check works in
+ * every UI language (it used to match the English words 'Loading'/'Enter').
+ * @param {HTMLOptionElement} opt
+ * @returns {boolean}
+ */
+function isTransientPlaceholder(opt) {
+    const key = opt.getAttribute('data-i18n') || '';
+    return key === 'common:loading'
+        || key.startsWith('settings:search_models_loading')
+        || key === 'settings:search_models_enter_key_first';
+}
+
 export class SearchableSelect {
     /**
      * Create a searchable select
@@ -31,8 +51,15 @@ export class SearchableSelect {
         }
 
         this.options = {
-            placeholder: options.placeholder || 'Search...',
-            noSelectionText: options.noSelectionText || 'Select an option...',
+            // Left null when the caller passes nothing, so the localized
+            // defaults are resolved at render time (see _placeholderText /
+            // _noSelectionText) and follow a UI language switch.
+            placeholder: options.placeholder || null,
+            // i18n key for the search placeholder; wins over `placeholder`
+            // and is re-resolved on every render, so it follows a UI
+            // language switch.
+            placeholderKey: options.placeholderKey || null,
+            noSelectionText: options.noSelectionText || null,
             allowCustomValue: options.allowCustomValue || false,
             onSelect: options.onSelect || null,
             renderOption: options.renderOption || null,
@@ -60,14 +87,16 @@ export class SearchableSelect {
 
         // Debug: log if no options found
         if (this.allOptions.length === 0) {
-            console.warn(`[SearchableSelect] No options found for #${this.originalSelect.id}, retrying...`);
+            console.debug(`[SearchableSelect] No options found for #${this.originalSelect.id}, retrying...`);
             // Retry after a short delay (options might not be parsed yet)
             setTimeout(() => {
                 this._updateFromOriginalSelect();
                 if (this.allOptions.length > 0) {
                     console.log(`[SearchableSelect] Options loaded for #${this.originalSelect.id}: ${this.allOptions.length} options`);
                 } else {
-                    console.error(`[SearchableSelect] Still no options for #${this.originalSelect.id}`);
+                    // Not an error: a list still loading only holds its placeholder,
+                    // and the MutationObserver picks the options up once they arrive.
+                    console.debug(`[SearchableSelect] Still no options for #${this.originalSelect.id}`);
                 }
             }, 100);
         }
@@ -96,7 +125,7 @@ export class SearchableSelect {
         // Selected value text
         this.displayText = document.createElement('span');
         this.displayText.className = 'searchable-select-value';
-        this.displayText.textContent = this.options.noSelectionText;
+        this.displayText.textContent = this._noSelectionText();
 
         // Badge for count
         this.badge = document.createElement('span');
@@ -132,7 +161,7 @@ export class SearchableSelect {
         this.searchInput = document.createElement('input');
         this.searchInput.type = 'text';
         this.searchInput.className = 'searchable-select-input';
-        this.searchInput.placeholder = this.options.placeholder;
+        this.searchInput.placeholder = this._placeholderText();
         this.searchInput.autocomplete = 'off';
 
         this.clearBtn = document.createElement('button');
@@ -151,7 +180,11 @@ export class SearchableSelect {
 
         this.dropdown.appendChild(this.searchHeader);
         this.dropdown.appendChild(this.optionsList);
-        this.wrapper.appendChild(this.dropdown);
+        // Portal the dropdown to <body> so it is never clipped by an ancestor's
+        // overflow (e.g. `.main-card { overflow: hidden }` on the Sample tab, or
+        // `.modal-content { overflow: auto }` in the Settings modal). It is
+        // positioned as `fixed` relative to the display element on open.
+        document.body.appendChild(this.dropdown);
     }
 
     /**
@@ -179,22 +212,92 @@ export class SearchableSelect {
             this.searchInput.focus();
         });
 
-        // Close on outside click
-        document.addEventListener('click', (e) => {
-            if (!this.wrapper.contains(e.target)) {
+        // Close on outside click. The dropdown is portalled to <body>, so a
+        // click inside it is NOT inside the wrapper — check both.
+        this._onDocClick = (e) => {
+            if (!this.wrapper.contains(e.target) && !this.dropdown.contains(e.target)) {
                 this._close();
             }
-        });
+        };
+        document.addEventListener('click', this._onDocClick);
+
+        // Reposition the portalled dropdown when the page (or any scroll
+        // container) scrolls or the viewport resizes while it is open. Bound
+        // here once; (de)registered in _open/_close to avoid idle overhead.
+        this._onReposition = () => {
+            if (this.isOpen) this._position();
+        };
 
         // Watch for programmatic changes to original select
-        const observer = new MutationObserver(() => {
+        this._observer = new MutationObserver(() => {
             this._updateFromOriginalSelect();
         });
-        observer.observe(this.originalSelect, {
+        this._observer.observe(this.originalSelect, {
             childList: true,
             subtree: true,
             attributes: true
         });
+
+        // Re-render the strings this component builds itself (count badge,
+        // "no results" / "press Enter" row) when the UI language changes.
+        this._onLocaleChanged = () => {
+            this.searchInput.placeholder = this._placeholderText();
+            if (this.allOptions.length === 0) {
+                this.displayText.textContent = this._noSelectionText();
+            }
+            this._updateBadge();
+            if (this.isOpen) this._renderOptions();
+        };
+        window.addEventListener('localeChanged', this._onLocaleChanged);
+    }
+
+    /**
+     * Search input placeholder: the caller's text, else the localized default.
+     * @returns {string}
+     */
+    _placeholderText() {
+        if (this.options.placeholderKey) return t(this.options.placeholderKey);
+        return this.options.placeholder || t('common:searchable_select_search_placeholder');
+    }
+
+    /**
+     * Text shown when there is nothing to select: the caller's text, else the
+     * localized default.
+     * @returns {string}
+     */
+    _noSelectionText() {
+        return this.options.noSelectionText || t('common:searchable_select_no_selection');
+    }
+
+    /**
+     * Position the portalled dropdown as `fixed`, anchored to the display
+     * element. Flips above the field when there isn't enough room below, and
+     * clamps the height to the available space.
+     */
+    _position() {
+        const rect = this.displayWrapper.getBoundingClientRect();
+        const gap = 4;
+        const margin = 8;
+        const desired = 400;
+        const spaceBelow = window.innerHeight - rect.bottom - margin;
+        const spaceAbove = rect.top - margin;
+
+        const openUp = spaceBelow < Math.min(desired, 220) && spaceAbove > spaceBelow;
+        const maxH = Math.max(140, Math.min(desired, openUp ? spaceAbove : spaceBelow));
+
+        // Mirror the original -1px bleed on each side so the dropdown lines up
+        // with the field's border.
+        this.dropdown.style.left = `${rect.left - 1}px`;
+        this.dropdown.style.width = `${rect.width + 2}px`;
+        this.dropdown.style.setProperty('--ss-max-h', `${maxH}px`);
+
+        if (openUp) {
+            this.dropdown.style.top = 'auto';
+            this.dropdown.style.bottom = `${window.innerHeight - rect.top + gap}px`;
+        } else {
+            this.dropdown.style.bottom = 'auto';
+            this.dropdown.style.top = `${rect.bottom + gap}px`;
+        }
     }
 
     /**
@@ -274,11 +377,22 @@ export class SearchableSelect {
         if (this.filteredOptions.length === 0) {
             const noResults = document.createElement('li');
             noResults.className = 'searchable-select-no-results';
-            noResults.innerHTML = this.options.allowCustomValue
-                ? '<span class="material-symbols-outlined">add_circle</span> Press Enter to use "<span class="custom-value"></span>"'
-                : '<span class="material-symbols-outlined">search_off</span> No results found';
+            const icon = document.createElement('span');
+            icon.className = 'material-symbols-outlined';
+            icon.textContent = this.options.allowCustomValue ? 'add_circle' : 'search_off';
+            noResults.appendChild(icon);
+            noResults.appendChild(document.createTextNode(' '));
             if (this.options.allowCustomValue) {
-                noResults.querySelector('.custom-value').textContent = this.searchInput.value;
+                const sentence = t('common:searchable_select_use_custom_value', { value: CUSTOM_VALUE_MARKER });
+                const [before, ...rest] = sentence.split(CUSTOM_VALUE_MARKER);
+                noResults.appendChild(document.createTextNode(before));
+                const valueSpan = document.createElement('span');
+                valueSpan.className = 'custom-value';
+                valueSpan.textContent = this.searchInput.value;
+                noResults.appendChild(valueSpan);
+                noResults.appendChild(document.createTextNode(rest.join('')));
+            } else {
+                noResults.appendChild(document.createTextNode(t('common:searchable_select_no_results')));
             }
             this.optionsList.appendChild(noResults);
             return;
@@ -448,6 +562,7 @@ export class SearchableSelect {
 
         this.isOpen = true;
         this.wrapper.classList.add('open');
+        this.dropdown.classList.add('open');
         this.arrow.textContent = 'expand_less';
 
         // Debug: log options state
@@ -455,6 +570,11 @@ export class SearchableSelect {
             console.warn(`[SearchableSelect] Opening dropdown for #${this.originalSelect.id} but allOptions is empty! Retrying...`);
             this._updateFromOriginalSelect();
         }
+
+        // Position the portalled dropdown and keep it anchored on scroll/resize.
+        this._position();
+        window.addEventListener('resize', this._onReposition);
+        document.addEventListener('scroll', this._onReposition, true);
 
         // Reset search and show all options
         this.searchInput.value = '';
@@ -483,8 +603,12 @@ export class SearchableSelect {
 
         this.isOpen = false;
         this.wrapper.classList.remove('open');
+        this.dropdown.classList.remove('open');
         this.arrow.textContent = 'expand_more';
         this.highlightedIndex = -1;
+
+        window.removeEventListener('resize', this._onReposition);
+        document.removeEventListener('scroll', this._onReposition, true);
     }
 
     /**
@@ -503,7 +627,7 @@ export class SearchableSelect {
      */
     _updateBadge() {
         if (this.options.showBadge && this.allOptions.length > 0) {
-            this.badge.textContent = `${this.allOptions.length} models`;
+            this.badge.textContent = t('common:searchable_select_model_count', { count: this.allOptions.length });
             this.badge.style.display = 'inline-flex';
         } else {
             this.badge.style.display = 'none';
@@ -521,7 +645,7 @@ export class SearchableSelect {
 
         options.forEach(opt => {
             const text = opt.textContent.trim();
-            if (opt.value === '' && (text.includes('Loading') || text.includes('Enter'))) {
+            if (opt.value === '' && isTransientPlaceholder(opt)) {
                 return; // Skip loading/placeholder
             }
 
@@ -556,7 +680,7 @@ export class SearchableSelect {
             this.displayText.classList.remove('placeholder');
             this.originalSelect.value = firstOpt.value;
         } else if (this.allOptions.length === 0) {
-            this.displayText.textContent = this.options.noSelectionText;
+            this.displayText.textContent = this._noSelectionText();
             this.displayText.classList.add('placeholder');
         }
 
@@ -607,6 +731,12 @@ export class SearchableSelect {
      * Destroy the searchable select and restore original
      */
     destroy() {
+        this._close();
+        document.removeEventListener('click', this._onDocClick);
+        window.removeEventListener('localeChanged', this._onLocaleChanged);
+        if (this._observer) this._observer.disconnect();
+        // The dropdown was portalled to <body> — remove it explicitly.
+        this.dropdown.remove();
         this.originalSelect.style.display = '';
         this.wrapper.parentNode.insertBefore(this.originalSelect, this.wrapper);
         this.wrapper.remove();
@@ -664,11 +794,4 @@ export const SearchableSelectFactory = {
         }
     },
 
-    /**
-     * Destroy all instances
-     */
-    destroyAll() {
-        this.instances.forEach(instance => instance.destroy());
-        this.instances.clear();
-    }
 };

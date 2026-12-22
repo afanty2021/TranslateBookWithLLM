@@ -102,7 +102,7 @@ async def test_standard_format():
     print("=" * 60)
     print()
 
-    from prompts.prompts import generate_translategemma_prompt
+    from src.prompts.prompts import generate_translategemma_prompt
 
     # 生成测试提示词
     prompt_pair = generate_translategemma_prompt(

@@ -9,11 +9,27 @@ Provides commands for:
 
 import argparse
 import asyncio
+import hashlib
+import json
+import re
 import sys
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
+# Force UTF-8 stdio so emoji prints (e.g. 💬, ❌, ⚠️) don't crash on Windows
+# cp1252 consoles. See issue #184.
+from src.utils.console import ensure_utf8_stdio
+ensure_utf8_stdio()
+
+from benchmark.aggregator import CLOUD_PROVIDERS, BenchmarkAggregator
 from benchmark.config import BenchmarkConfig, DEFAULT_EVALUATOR_MODEL, DEFAULT_EVALUATOR_PROVIDER, DEFAULT_POE_EVALUATOR_MODEL
-from benchmark.runner import BenchmarkRunner, quick_benchmark, full_benchmark
+from benchmark.models import (
+    BenchmarkRun,
+    TranslationEntry,
+    TranslationsFile,
+)
+from benchmark.runner import BenchmarkRunner
 from benchmark.results.storage import ResultsStorage
 from benchmark.wiki.generator import WikiGenerator
 from benchmark.translator import (
@@ -98,6 +114,9 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Get models based on provider
     models = args.models
     if not models:
+        if provider == "poe":
+            log_callback("error", "Poe provider requires explicit --models (e.g. 'gemini-3-flash-preview', 'mistral-medium-3.1', 'gpt-5-mini').")
+            return 1
         if provider == "openrouter":
             print(colored("Fetching available OpenRouter models...", Colors.CYAN))
             models_data = asyncio.run(get_available_openrouter_models(config))
@@ -126,16 +145,57 @@ def cmd_run(args: argparse.Namespace) -> int:
     # Show provider info
     print(colored(f"Translation provider: {provider.upper()}", Colors.YELLOW))
 
-    # Determine languages
-    if args.full:
-        language_codes = None  # Full benchmark uses all languages
-        print(colored("Running FULL benchmark with all 40+ languages", Colors.YELLOW))
+    # Determine pairs / language codes
+    pairs: Optional[list[tuple[str, str]]] = None
+    language_codes: Optional[list[str]] = None
+    pair_set_name = getattr(args, "pair_set", None)
+    if pair_set_name:
+        if getattr(args, "pairs", None):
+            log_callback("error", "--pair-set and --pairs are mutually exclusive.")
+            return 1
+        from benchmark.canonical_pairs import get_pair_set
+        try:
+            pairs = get_pair_set(pair_set_name)
+        except KeyError as exc:
+            log_callback("error", str(exc))
+            return 1
+        print(colored(
+            f"Running benchmark on canonical '{pair_set_name}' set ({len(pairs)} pair(s)): "
+            f"{', '.join(f'{s}:{t}' for s, t in pairs)}",
+            Colors.CYAN,
+        ))
+    elif getattr(args, "pairs", None):
+        pairs = []
+        for spec in args.pairs:
+            if ":" not in spec:
+                log_callback("error", f"--pairs entries must be 'src:tgt' (got: {spec})")
+                return 1
+            src, tgt = spec.split(":", 1)
+            pairs.append((src.strip(), tgt.strip()))
+        print(colored(f"Running benchmark on {len(pairs)} pair(s): {', '.join(args.pairs)}", Colors.CYAN))
+    elif args.full:
+        from benchmark.canonical_pairs import get_pair_set
+        pairs = get_pair_set("full")
+        print(colored(
+            f"Running canonical 'full' set ({len(pairs)} pair(s)): "
+            f"{', '.join(f'{s}:{t}' for s, t in pairs)}",
+            Colors.YELLOW,
+        ))
     elif args.languages:
         language_codes = args.languages
-        print(colored(f"Running benchmark with languages: {', '.join(language_codes)}", Colors.CYAN))
+        print(colored(f"Running benchmark with languages: {', '.join(language_codes)} (English source)", Colors.CYAN))
     else:
-        language_codes = config.quick_languages
-        print(colored(f"Running QUICK benchmark with {len(language_codes)} languages", Colors.CYAN))
+        from benchmark.canonical_pairs import get_pair_set
+        pairs = get_pair_set("quick")
+        print(colored(
+            f"Running canonical 'quick' set ({len(pairs)} pair(s)): "
+            f"{', '.join(f'{s}:{t}' for s, t in pairs)}",
+            Colors.CYAN,
+        ))
+
+    evaluate = not getattr(args, "no_evaluate", False)
+    if not evaluate:
+        print(colored("Auto-evaluation DISABLED — translations only.", Colors.YELLOW))
 
     # Check for resumable run
     storage = ResultsStorage(config)
@@ -161,7 +221,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         run = asyncio.run(runner.run(
             models=models,
             language_codes=language_codes,
+            pairs=pairs,
             resume_run=resume_run,
+            evaluate=evaluate,
         ))
 
         # Save results
@@ -298,17 +360,85 @@ def cmd_export(args: argparse.Namespace) -> int:
         return 1
 
 
-def cmd_models(args: argparse.Namespace) -> int:
-    """List available models for benchmarking."""
-    print_banner()
+def _fetch_model_ids(provider: str, config: BenchmarkConfig) -> list[str]:
+    """Return a flat list of model IDs available on the given provider."""
+    if provider == "ollama":
+        return asyncio.run(get_available_ollama_models(config)) or []
+    if provider == "openrouter":
+        models = asyncio.run(get_available_openrouter_models(config)) or []
+        return [m.get("id") if isinstance(m, dict) else m for m in models]
+    if provider == "openai":
+        models = asyncio.run(get_available_openai_models(config)) or []
+        return [m.get("id") if isinstance(m, dict) else m for m in models]
+    if provider == "poe":
+        from src.core.llm.providers.poe import PoeProvider
+        if not config.poe.api_key:
+            return []
+        poe = PoeProvider(api_key=config.poe.api_key, model="placeholder")
+        models = asyncio.run(poe.get_available_models()) or []
+        return [m.get("id") for m in models if m.get("id")]
+    return []
 
+
+def _close_matches(target: str, candidates: list[str], limit: int = 10) -> list[str]:
+    """Return up to `limit` close matches to `target` from `candidates`.
+
+    Combines difflib similarity with substring/token overlap so single-token
+    misspellings like 'gemini-3-flash-preview' surface 'gemini-3-flash'.
+    """
+    import difflib
+    target_l = target.lower()
+    target_tokens = set(re.split(r"[^a-z0-9]+", target_l))
+    target_tokens.discard("")
+
+    scored: list[tuple[float, str]] = []
+    for c in candidates:
+        if not c:
+            continue
+        cl = c.lower()
+        ratio = difflib.SequenceMatcher(None, target_l, cl).ratio()
+        if target_l in cl or cl in target_l:
+            ratio += 0.2
+        c_tokens = set(re.split(r"[^a-z0-9]+", cl))
+        if target_tokens & c_tokens:
+            ratio += 0.1 * len(target_tokens & c_tokens)
+        scored.append((ratio, c))
+
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [c for _, c in scored[:limit]]
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """List available models for benchmarking, or validate a specific id."""
     config = BenchmarkConfig.from_cli_args(
         openrouter_key=args.openrouter_key,
         openai_key=args.openai_key,
         openai_endpoint=args.openai_endpoint,
+        poe_key=getattr(args, "poe_key", None),
         translation_provider=args.provider,
     )
     provider = args.provider
+
+    # --check: validate a single model id and exit 0/1.
+    if getattr(args, "check", None):
+        target = args.check
+        ids = _fetch_model_ids(provider, config)
+        if not ids:
+            print(f"NOT FOUND: could not fetch model list from {provider} "
+                  f"(missing API key, network error, or service down)")
+            return 1
+        if target in ids:
+            print(f"OK: '{target}' is available on {provider}")
+            return 0
+        matches = _close_matches(target, ids)
+        print(f"NOT FOUND: '{target}' is not a valid {provider} model id.")
+        if matches:
+            print("Closest matches:")
+            for m in matches:
+                print(f"  - {m}")
+        return 1
+
+    print_banner()
 
     if provider == "openrouter":
         print(colored("Fetching OpenRouter models...\n", Colors.CYAN))
@@ -366,6 +496,23 @@ def cmd_models(args: argparse.Namespace) -> int:
         print()
         print(colored("Tip: Use -m and --openai-endpoint to specify a backend, e.g.:", Colors.YELLOW))
         print("  python -m benchmark.cli run -p openai --openai-endpoint http://localhost:8080/v1 -m your-model")
+
+    elif provider == "poe":
+        print(colored("Fetching Poe models...\n", Colors.CYAN))
+        ids = _fetch_model_ids("poe", config)
+        if not ids:
+            log_callback("error", "Failed to fetch Poe models. Check POE_API_KEY or --poe-key.")
+            return 1
+
+        print(colored(f"Available Poe Models ({len(ids)}):\n", Colors.BOLD))
+        for model_id in ids[:80]:
+            print(f"  - {model_id}")
+        if len(ids) > 80:
+            print(f"  ... ({len(ids) - 80} more)")
+
+        print()
+        print(colored("Tip: Use -m to specify a model, e.g.:", Colors.YELLOW))
+        print("  python -m benchmark.cli run -p poe -m gemini-3-flash")
 
     else:
         print(colored("Detecting Ollama models...\n", Colors.CYAN))
@@ -567,6 +714,230 @@ def cmd_wiki_publish(args: argparse.Namespace) -> int:
         return 1
 
 
+_SCHEMA_VERSION_V2 = "2.0"
+_GITHUB_LOGIN_RE = re.compile(r"^github:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$")
+
+
+def _slugify_for_filename(text: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", text).strip("-").lower()
+    return slug or "model"
+
+
+def _sha256_text(text: str) -> str:
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def _detect_tbl_version() -> str:
+    """Best-effort TBL version: env var > git short SHA > 'dev'."""
+    import os
+    env = os.getenv("TBL_VERSION")
+    if env:
+        return env
+    try:
+        import subprocess
+        result = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return f"git-{result.stdout.strip()}"
+    except Exception:
+        pass
+    return "dev"
+
+
+def _validate_against_schema(doc: dict, schema_name: str) -> list[str]:
+    """Validate `doc` against `benchmark/schemas/<schema_name>`. Returns [] on success."""
+    schema_path = Path(__file__).parent / "schemas" / schema_name
+    if not schema_path.exists():
+        return [f"Schema file not found: {schema_path}"]
+    try:
+        import jsonschema
+    except ImportError:
+        return ["WARN: jsonschema not installed; skipping schema validation. Install with `pip install jsonschema`."]
+    with schema_path.open("r", encoding="utf-8") as f:
+        schema = json.load(f)
+    validator = jsonschema.Draft202012Validator(schema)
+    errors = sorted(validator.iter_errors(doc), key=lambda e: e.path)
+    return [f"{'/'.join(str(p) for p in err.path) or '<root>'}: {err.message}" for err in errors]
+
+
+def _extract_translations_from_run(run: BenchmarkRun, source_lang_default: str) -> tuple[str, list[TranslationEntry]]:
+    """Extract translation entries from a BenchmarkRun. Returns (model_id, entries).
+
+    Assumes a single model per run (typical for benchmark v2). If multiple
+    models present, picks the most-frequent and warns.
+    """
+    if not run.results:
+        raise ValueError(f"Run {run.run_id} has no results.")
+    model_counts: dict[str, int] = {}
+    for r in run.results:
+        model_counts[r.model] = model_counts.get(r.model, 0) + 1
+    primary = max(model_counts.items(), key=lambda kv: kv[1])[0]
+    if len(model_counts) > 1:
+        log_callback("warning",
+                     f"Run has multiple models {list(model_counts)}; keeping only '{primary}'.")
+    entries: list[TranslationEntry] = []
+    seen: set[tuple[str, str]] = set()
+    for r in run.results:
+        if r.model != primary or not r.success:
+            continue
+        key = (r.source_text_id, r.target_language)
+        if key in seen:
+            continue
+        seen.add(key)
+        entries.append(TranslationEntry(
+            text_id=r.source_text_id,
+            source_lang=source_lang_default,
+            target_lang=r.target_language,
+            output=r.translated_text,
+            output_hash=_sha256_text(r.translated_text),
+            translation_latency_ms=int(r.translation_time_ms or 0),
+            produced_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        ))
+    return primary, entries
+
+
+def _merge_translations(existing: Optional[TranslationsFile],
+                        model_id: str, provider: str,
+                        tbl_version: str, prompt_version: str,
+                        contributor: dict,
+                        new_entries: list[TranslationEntry]) -> TranslationsFile:
+    """Merge new entries into an existing TranslationsFile (or create a fresh one)."""
+    if existing is None:
+        return TranslationsFile(
+            schema_version=_SCHEMA_VERSION_V2,
+            model_provider=provider,
+            model_id=model_id,
+            tbl_version=tbl_version,
+            prompt_version=prompt_version,
+            contributors=[contributor],
+            translations=new_entries,
+        )
+    by_key = existing.by_key()
+    for e in new_entries:
+        by_key[e.key] = e  # newest wins
+    merged_entries = sorted(by_key.values(), key=lambda t: (t.text_id, t.target_lang))
+    contribs = list(existing.contributors)
+    if contributor not in contribs:
+        contribs.append(contributor)
+    return TranslationsFile(
+        schema_version=_SCHEMA_VERSION_V2,
+        model_provider=provider,
+        model_id=model_id,
+        tbl_version=existing.tbl_version or tbl_version,
+        prompt_version=existing.prompt_version or prompt_version,
+        contributors=contribs,
+        translations=merged_entries,
+    )
+
+
+def cmd_add_translations(args: argparse.Namespace) -> int:
+    """Add translations from a benchmark run to benchmark/data/translations/<slug>.json."""
+    print_banner()
+
+    submitted_by = args.by
+    if not _GITHUB_LOGIN_RE.match(submitted_by):
+        log_callback("error", f"--by must be 'github:<username>' (got: {submitted_by})")
+        return 1
+
+    source_path = Path(args.input).expanduser()
+    if not source_path.is_file():
+        log_callback("error", f"Input file not found: {source_path}")
+        return 1
+
+    try:
+        payload = json.loads(source_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        log_callback("error", f"Failed to parse {source_path}: {exc}")
+        return 1
+
+    run = BenchmarkRun.from_dict(payload)
+    provider = args.provider
+    tbl_version = args.tbl_version or _detect_tbl_version()
+    prompt_version = args.prompt_version or "v1"
+
+    try:
+        model_id, new_entries = _extract_translations_from_run(run, args.source_lang)
+    except ValueError as exc:
+        log_callback("error", str(exc))
+        return 1
+
+    if not new_entries:
+        log_callback("error", f"No valid translations in run {run.run_id}.")
+        return 1
+
+    config = BenchmarkConfig()
+    translations_dir = Path(args.output).expanduser() if args.output else config.paths.base_dir / "data" / "translations"
+    translations_dir.mkdir(parents=True, exist_ok=True)
+    slug = _slugify_for_filename(model_id)
+    out_path = translations_dir / f"{slug}.json"
+
+    existing: Optional[TranslationsFile] = None
+    if out_path.exists():
+        try:
+            existing = TranslationsFile.from_dict(json.loads(out_path.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, KeyError) as exc:
+            log_callback("error", f"Failed to load existing {out_path}: {exc}")
+            return 1
+
+    contributor = {"by": submitted_by, "at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if args.notes:
+        contributor["notes"] = args.notes
+
+    merged = _merge_translations(existing, model_id, provider, tbl_version, prompt_version,
+                                 contributor, new_entries)
+    doc = merged.to_dict()
+
+    errors = _validate_against_schema(doc, "translations.schema.json")
+    if errors and not errors[0].startswith("WARN:"):
+        log_callback("error", "Translations failed schema validation:")
+        for err in errors[:10]:
+            print(f"  - {err}")
+        return 1
+    elif errors:
+        log_callback("warning", errors[0])
+
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out_path)
+
+    print(colored(f"\nTranslations written: {out_path}", Colors.GREEN))
+    print(colored(f"  Model:        {model_id} ({provider})", Colors.CYAN))
+    print(colored(f"  Added/merged: {len(new_entries)} entries", Colors.CYAN))
+    print(colored(f"  Total now:    {len(merged.translations)}", Colors.CYAN))
+    return 0
+
+
+def cmd_aggregate(args: argparse.Namespace) -> int:
+    """Build a BenchmarkRun by joining translations/ + judgments/ (split layout)."""
+    print_banner()
+
+    config = BenchmarkConfig()
+    translations_dir = Path(args.translations_dir).expanduser() if args.translations_dir else \
+        config.paths.base_dir / "data" / "translations"
+    judgments_dir = Path(args.judgments_dir).expanduser() if args.judgments_dir else \
+        config.paths.base_dir / "data" / "judgments"
+
+    aggregator = BenchmarkAggregator(translations_dir, judgments_dir, active_judge_id=args.judge_id)
+    try:
+        run = aggregator.aggregate(run_id=args.run_id)
+    except RuntimeError as exc:
+        log_callback("error", str(exc))
+        return 1
+
+    output_path = Path(args.output).expanduser() if args.output else config.paths.results_dir / f"{run.run_id}.json"
+    aggregator.write_run(run, output_path)
+
+    print(colored(f"\nAggregated run written: {output_path}", Colors.GREEN))
+    aggregator.print_stats()
+    print(f"  Models:    {len(run.models)}")
+    print(f"  Languages: {len(run.languages)}")
+    print(f"  Judge:     {aggregator.active_judge_id}")
+    return 0
+
+
 def print_run_summary(run) -> None:
     """Print a summary of a benchmark run."""
     print(colored("\n" + "=" * 60, Colors.BOLD))
@@ -661,9 +1032,31 @@ Examples:
     )
     run_parser.add_argument(
         "-p", "--provider",
-        choices=["ollama", "openai", "openrouter"],
+        choices=["ollama", "openai", "openrouter", "poe"],
         default="ollama",
-        help="Translation provider: 'ollama' (local, default), 'openai' (OpenAI-compatible), or 'openrouter' (cloud, 200+ models)"
+        help="Translation provider: 'ollama' (local), 'openai' (OpenAI-compatible), "
+             "'openrouter' (cloud), or 'poe' (Poe.com unified API)."
+    )
+    run_parser.add_argument(
+        "--pairs",
+        nargs="+",
+        metavar="SRC:TGT",
+        help="Explicit (source:target) language pairs, e.g. 'en:zh-Hans en:fr ja:en'. "
+             "Overrides --languages and --full. Texts are filtered by `source_language`. "
+             "Mutually exclusive with --pair-set.",
+    )
+    run_parser.add_argument(
+        "--pair-set",
+        choices=["quick", "standard", "full"],
+        help="Use a canonical pair set defined in benchmark/canonical_pairs.py: "
+             "'quick' (8 pairs), 'standard' (16 pairs), 'full' (28 pairs). "
+             "Mutually exclusive with --pairs.",
+    )
+    run_parser.add_argument(
+        "--no-evaluate",
+        action="store_true",
+        help="Skip automatic LLM judge. Translations are saved with scores=None, "
+             "ready for manual evaluation via scripts/dump_for_evaluation.py.",
     )
     run_parser.add_argument(
         "--openai-key",
@@ -756,7 +1149,7 @@ Examples:
     models_parser = subparsers.add_parser("models", help="List available models for benchmarking")
     models_parser.add_argument(
         "-p", "--provider",
-        choices=["ollama", "openai", "openrouter"],
+        choices=["ollama", "openai", "openrouter", "poe"],
         default="ollama",
         help="Provider to list models for (default: ollama)"
     )
@@ -771,6 +1164,16 @@ Examples:
     models_parser.add_argument(
         "--openrouter-key",
         help="OpenRouter API key (required for listing OpenRouter models)"
+    )
+    models_parser.add_argument(
+        "--poe-key",
+        help="Poe API key (overrides POE_API_KEY env)"
+    )
+    models_parser.add_argument(
+        "--check",
+        metavar="MODEL_ID",
+        help="Validate that MODEL_ID exists on the provider. Exits 0 if found, "
+             "1 if not. On miss, prints up to 10 close matches to stdout."
     )
     models_parser.set_defaults(func=cmd_models)
 
@@ -793,6 +1196,77 @@ Examples:
         help="Output file path (default: benchmark_results/<run_id>.csv)"
     )
     export_parser.set_defaults(func=cmd_export)
+
+    # add-translations command (split-layout v2)
+    add_t_parser = subparsers.add_parser(
+        "add-translations",
+        help="Add translations from a benchmark run to benchmark/data/translations/<slug>.json",
+    )
+    add_t_parser.add_argument(
+        "input",
+        help="Path to the benchmark run JSON (e.g. benchmark_results/<run_id>.json)",
+    )
+    add_t_parser.add_argument(
+        "--by",
+        required=True,
+        help="GitHub identity, e.g. github:hydropix",
+    )
+    add_t_parser.add_argument(
+        "--provider",
+        required=True,
+        choices=sorted(CLOUD_PROVIDERS | {"ollama"}),
+        help="Provider used to produce the translations.",
+    )
+    add_t_parser.add_argument(
+        "--tbl-version",
+        help="TBL version label (defaults to git short SHA or 'dev').",
+    )
+    add_t_parser.add_argument(
+        "--prompt-version",
+        default="v1",
+        help="Prompt version label.",
+    )
+    add_t_parser.add_argument(
+        "--source-lang",
+        default="en",
+        help="Source language code for the texts (default: en).",
+    )
+    add_t_parser.add_argument(
+        "--notes",
+        help="Optional free-text notes attached to the contributor entry (<=2000 chars).",
+    )
+    add_t_parser.add_argument(
+        "-o", "--output",
+        help="Destination directory (default: benchmark/data/translations/).",
+    )
+    add_t_parser.set_defaults(func=cmd_add_translations)
+
+    # aggregate command (split-layout v2)
+    aggregate_parser = subparsers.add_parser(
+        "aggregate",
+        help="Join translations/ + judgments/ into a BenchmarkRun JSON for the wiki",
+    )
+    aggregate_parser.add_argument(
+        "--translations-dir",
+        help="Where to read translations/ (default: benchmark/data/translations).",
+    )
+    aggregate_parser.add_argument(
+        "--judgments-dir",
+        help="Where to read judgments/ (default: benchmark/data/judgments).",
+    )
+    aggregate_parser.add_argument(
+        "--judge-id",
+        help="Active judge id to display. Required if multiple judges present.",
+    )
+    aggregate_parser.add_argument(
+        "--output",
+        help="Where to write the aggregated run JSON (default: benchmark_results/<run_id>.json).",
+    )
+    aggregate_parser.add_argument(
+        "--run-id",
+        help="Run ID for the aggregated run (default: aggregated_<UTC>).",
+    )
+    aggregate_parser.set_defaults(func=cmd_aggregate)
 
     # Delete command
     delete_parser = subparsers.add_parser("delete", help="Delete a benchmark run")

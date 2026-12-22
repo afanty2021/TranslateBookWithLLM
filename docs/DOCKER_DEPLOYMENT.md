@@ -48,7 +48,7 @@ Edit your `.env` file:
 ```env
 LLM_PROVIDER=ollama
 API_ENDPOINT=http://host.docker.internal:11434/api/generate
-DEFAULT_MODEL=mistral-small:24b
+DEFAULT_MODEL=qwen3:14b
 ```
 
 **Linux:**
@@ -58,7 +58,7 @@ Option 1: Use host IP address
 ```env
 LLM_PROVIDER=ollama
 API_ENDPOINT=http://192.168.1.100:11434/api/generate  # Replace with your host IP
-DEFAULT_MODEL=mistral-small:24b
+DEFAULT_MODEL=qwen3:14b
 ```
 
 Option 2: Uncomment `extra_hosts` in [docker-compose.yml](docker-compose.yml:64-66):
@@ -81,7 +81,7 @@ Edit your `.env` file:
 ```env
 LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_api_key_here
-GEMINI_MODEL=gemini-2.0-flash
+GEMINI_MODEL=gemini-3.6-flash
 ```
 
 ### Using OpenAI (Cloud LLM)
@@ -259,7 +259,7 @@ docker-compose exec translatebook python translate.py \
   -i /app/translated_files/input.epub \
   -o /app/translated_files/output_fr.epub \
   -sl English -tl French \
-  -m mistral-small:24b
+  -m qwen3:14b
 ```
 
 ### SRT Subtitle Translation via CLI
@@ -280,7 +280,7 @@ docker-compose exec translatebook python translate.py \
   -o /app/translated_files/book_fr.txt \
   --provider gemini \
   --gemini_api_key $GEMINI_API_KEY \
-  -m gemini-2.0-flash
+  -m gemini-3.6-flash
 ```
 
 **OpenAI:**
@@ -291,7 +291,7 @@ docker-compose exec translatebook python translate.py \
   --provider openai \
   --openai_api_key $OPENAI_API_KEY \
   --api_endpoint https://api.openai.com/v1/chat/completions \
-  -m gpt-4o
+  -m gpt-6-luna
 ```
 
 ### Batch Processing with Docker
@@ -421,7 +421,7 @@ curl http://localhost:11434/api/tags
 
 # Pull a model if needed
 docker-compose exec translatebook curl -X POST http://host.docker.internal:11434/api/pull \
-  -d '{"name": "mistral-small:24b"}'
+  -d '{"name": "qwen3:14b"}'
 ```
 
 **Verify configuration:**
@@ -490,6 +490,18 @@ server {
 }
 ```
 
+The web UI has no password of its own: have the reverse proxy ask for a login before it is reachable from outside a network you trust.
+
+The server checks the `Host` header to block DNS-rebinding attacks. The Docker setup binds to `HOST=0.0.0.0`, where, with no `ALLOWED_HOSTS`, only names that can belong to your own network are accepted: `localhost`, private, loopback and link-local addresses (`192.168.1.20`, `10.0.0.5`, Tailscale `100.x` addresses), single-label names (`nas`, a Docker service name) and names ending in `.local`, `.lan`, `.home`, `.home.arpa`, `.internal`, `.intranet`, `.corp`, `.private` or `.ts.net`, plus `host.docker.internal`. Opening the UI from another computer by IP address or by such a name keeps working with no configuration.
+
+A public domain name forwarded by a reverse proxy, such as `translate.example.com` in the example above, is rejected with HTTP 403 until you list it (whatever `HOST` is):
+
+```env
+ALLOWED_HOSTS=translate.example.com
+```
+
+`ALLOWED_HOSTS` is a comma-separated list of host names with an optional port (`nas.lan:5000`). Loopback names (`localhost`, `127.0.0.1`, `[::1]`) are always accepted. Once `ALLOWED_HOSTS` is set, it replaces the local-network rule above: only the listed names (and loopback names) are accepted, so also list any LAN address or name you still open the UI with, for example `ALLOWED_HOSTS=translate.example.com,192.168.1.20:5000,nas.lan:5000`. The rejected `Host` is written to the server log.
+
 ### Docker Swarm / Kubernetes
 
 For orchestration, consider:
@@ -513,7 +525,7 @@ For orchestration, consider:
 
 All translations include a discrete signature for attribution:
 
-- **EPUB**: Adds Dublin Core metadata (`dc:contributor` with role "trl", `dc:description`)
+- **EPUB**: Adds Dublin Core metadata (`dc:contributor` with role "trl", `dc:description`) and appends a short attribution page at the end of the book
 - **Text Files**: Adds footer with project name and GitHub link
 - **SRT Files**: Adds comment at end with attribution
 
@@ -527,6 +539,9 @@ SIGNATURE_ENABLED=true
 
 # Disable signatures
 SIGNATURE_ENABLED=false
+
+# Keep the OPF metadata attribution but drop the visible EPUB end page
+ATTRIBUTION_PAGE_ENABLED=false
 ```
 
 See [TRANSLATION_SIGNATURE.md](../TRANSLATION_SIGNATURE.md) for details.

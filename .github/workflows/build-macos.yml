@@ -10,7 +10,13 @@ permissions:
   contents: write
 
 jobs:
+  verify-version:
+    if: startsWith(github.ref, 'refs/tags/')
+    uses: ./.github/workflows/verify-tag-version.yml
+
   build-macos:
+    needs: verify-version
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -18,7 +24,7 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
             artifact_suffix: Intel
-          - os: macos-14
+          - os: macos-15
             arch: arm64
             artifact_suffix: AppleSilicon
 
@@ -91,13 +97,13 @@ jobs:
 
         You need at least one LLM provider to translate:
 
-        - Poe (Recommended) - Easy setup, multiple AI models: https://poe.com/api_key
-        - Ollama (Local) - Free, runs on your machine: https://ollama.com
-        - OpenRouter - 200+ cloud models: https://openrouter.ai/keys
-        - OpenAI - GPT models: https://platform.openai.com/api-keys
-        - Mistral - French AI lab: https://console.mistral.ai/api-keys
         - DeepSeek - Chinese AI lab: https://platform.deepseek.com/api_keys
         - Gemini - Google AI: https://aistudio.google.com/apikey
+        - Mistral - French AI lab: https://console.mistral.ai/api-keys
+        - Ollama (Local) - Free, runs on your machine: https://ollama.com
+        - OpenAI - GPT models: https://platform.openai.com/api-keys
+        - OpenRouter - 200+ cloud models: https://openrouter.ai/keys
+        - Poe - Multi-model cloud aggregator: https://poe.com/api_key
 
         For local translation with Ollama:
         1. Install Ollama from https://ollama.com
@@ -127,7 +133,7 @@ jobs:
         ## Usage
 
         - Web UI: http://localhost:5000
-        - Supported formats: .txt, .epub, .srt, .docx, .odt
+        - Supported formats: .txt, .epub, .srt, .docx, .pdf, .odt
         - Output files: TranslateBook_Data/translated_files/
 
         ## Links

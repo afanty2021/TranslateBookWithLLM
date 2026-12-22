@@ -13,17 +13,20 @@ Features:
 API Documentation: https://creator.poe.com/docs/external-applications/openai-compatible-api
 """
 
-from typing import Optional, Dict, Any, Callable, List
-import httpx
-import asyncio
-import json
+import logging
+from typing import Any, Dict, Iterable, List, Optional, Union
 
-from src.config import REQUEST_TIMEOUT, MAX_TRANSLATION_ATTEMPTS
-from ..base import LLMProvider, LLMResponse
-from ..exceptions import ContextOverflowError, RateLimitError
+from src.config import POE_DISABLE_THINKING, POE_DISABLE_WEB_SEARCH
+
+from ..base import LLMRequest
+from ..catalog import CatalogCache
+from ..policy import RetryPolicy
+from .openai_chat import OpenAIChatProvider
+
+logger = logging.getLogger("llm.poe")
 
 
-class PoeProvider(LLMProvider):
+class PoeProvider(OpenAIChatProvider):
     """
     Provider for Poe API (OpenAI-compatible).
 
@@ -37,19 +40,20 @@ class PoeProvider(LLMProvider):
 
     Configuration:
         endpoint: https://api.poe.com/v1/chat/completions
-        model: Bot name on Poe (e.g., "Claude-Sonnet-4", "GPT-4o")
+        model: Bot name on Poe (e.g., "claude-sonnet-5.5", "gpt-5.2")
         api_key: Poe API key (get from https://poe.com/api_key)
 
     Example:
         >>> provider = PoeProvider(
         ...     api_key="your-poe-api-key",
-        ...     model="Claude-Sonnet-4"
+        ...     model="claude-sonnet-5.5"
         ... )
         >>> response = await provider.generate("Translate: Hello")
     """
 
     # Poe API endpoints
     API_URL = "https://api.poe.com/v1/chat/completions"
+    MODELS_URL = "https://api.poe.com/v1/models"
 
     # Model context sizes (approximate, based on underlying models)
     MODEL_CONTEXT_SIZES = {
@@ -63,75 +67,170 @@ class PoeProvider(LLMProvider):
 
     # Fallback models (popular Poe bots for translation)
     FALLBACK_MODELS = [
-        "Claude-Sonnet-4",
-        "Claude-Opus-4.1",
-        "GPT-4o",
-        "Gemini-2.5-Pro",
-        "Llama-3.1-405B",
-        "Grok-4",
+        "claude-sonnet-5.5",
+        "claude-opus-4.8",
+        "gpt-5.2",
+        "gemini-4-hydrogen",
+        "deepseek-v4-pro",
+        "grok-4.7",
     ]
 
-    # Session cost tracking (class-level)
-    _session_cost = 0.0
-    _session_tokens = {"prompt": 0, "completion": 0}
-    _cost_callback: Optional[Callable[[Dict[str, Any]], None]] = None
+    # --- Bot default overrides ---------------------------------------------
+    # Poe has no universal switch for reasoning or web search: each bot
+    # advertises its own knobs in the `parameters` array of /v1/models, and the
+    # API REJECTS any knob a bot does not advertise ("API Bots do not support
+    # extra_body fields: ...", or "Unrecognized request argument supplied: ...",
+    # both HTTP 400). So the overrides we send are derived from the bot's own
+    # schema instead of a hardcoded model list.
+
+    # Reasoning enum knobs, ordered least-thinking first: first match wins.
+    REASONING_ENUM_PREFERENCES = {
+        "thinking_level": ("minimal", "low"),
+        "reasoning_effort": ("none", "minimal", "low"),
+    }
+    # Reasoning numeric knobs: send the schema minimum (0 = no thinking budget).
+    REASONING_BUDGET_PARAMS = ("thinking_budget",)
+    # Reasoning boolean knobs: off.
+    REASONING_TOGGLE_PARAMS = ("enable_thinking",)
+    # `output_effort` (Claude 4.6/4.8) is deliberately left alone: it caps the
+    # whole answer, not just hidden reasoning, so forcing it down would degrade
+    # the translation itself.
+
+    # Retrieval knobs, off: a book is self-contained, so search results are
+    # paid prompt tokens at best and context pollution at worst. Default is on
+    # for gemini-3.6-flash and grok-4.5, where it inflates every single chunk.
+    WEB_SEARCH_PARAMS = ("web_search", "enable_web_search")
+
+    # Advertised parameter schemas, fetched once per process: {model_id: [param]}.
+    # A failed fetch is retried after CATALOG_RETRY_SECONDS. The cache is safe
+    # to share across the per-job event loops (see CatalogCache).
+    CATALOG_RETRY_SECONDS = 300
+    _catalog = CatalogCache("Poe", retry_seconds=CATALOG_RETRY_SECONDS)
+    # Resolved overrides, keyed by model *and* flags since they decide the
+    # result: {(model_id, disable_thinking, disable_web_search): {param: value}}
+    _bot_overrides: Dict[tuple, Dict[str, Any]] = {}
+
+    DEFAULT_CONTEXT_LIMIT = 32000  # Conservative default for unknown models
+    DISPLAY_NAME = "Poe"
+    # Poe's 400s for an unsupported knob do not always name it: when our own
+    # overrides are in the request, retry once without them to rule them out.
+    DROP_ALL_OPTIONAL_ON_UNNAMED_400 = True
+    STATUS_HINTS = {
+        401: "invalid API key, get one at https://poe.com/api_key",
+        402: "insufficient points/credits, see https://poe.com/subscribe",
+        404: "bot not found (only public bots are reachable through the API)",
+    }
 
     def __init__(
         self,
-        api_key: str,
-        model: str = "Claude-Sonnet-4",
-        api_endpoint: Optional[str] = None
+        api_key: Union[str, List[str]],
+        model: str = "claude-sonnet-5.5",
+        api_endpoint: Optional[str] = None,
+        disable_thinking: bool = POE_DISABLE_THINKING,
+        disable_web_search: bool = POE_DISABLE_WEB_SEARCH,
+        *,
+        retry_policy: Optional[RetryPolicy] = None,
+        temperature: Optional[float] = None,
+        log_callback=None,
     ):
         """
         Initialize the Poe provider.
 
         Args:
             api_key: Poe API key (get from https://poe.com/api_key)
-            model: Bot name on Poe (default: Claude-Sonnet-4)
+            model: Bot name on Poe (default: claude-sonnet-5.5)
             api_endpoint: Optional custom API endpoint (default: https://api.poe.com/v1)
+            disable_thinking: Ask the bot for its lowest reasoning setting.
+                Translation gains nothing from reasoning tokens but pays for
+                them: gemini-3.6-flash spends ~1170 reasoning tokens on a
+                102-token prompt at its default thinking_level.
+            disable_web_search: Turn off retrieval on bots that default to it.
+                grok-4.5 sends 1141 prompt tokens for an 84-token translation
+                prompt with search on, and every chunk pays that.
         """
-        super().__init__(model)
-        self.api_key = api_key
-        self.api_endpoint = api_endpoint or self.API_URL
+        super().__init__(
+            api_key=api_key, model=model, api_endpoint=api_endpoint, provider_name="poe",
+            retry_policy=retry_policy, temperature=temperature, log_callback=log_callback,
+        )
+        self.disable_thinking = disable_thinking
+        self.disable_web_search = disable_web_search
 
-    def _get_context_limit(self) -> int:
+    async def _load_model_parameters(self) -> Optional[Dict[str, List[Dict[str, Any]]]]:
         """
-        Determine context limit based on model name.
+        The parameter schemas Poe advertises for every bot.
 
-        Returns:
-            Context limit in tokens
+        Fetched once per process. Returns None when the catalog is
+        unreachable, which means "unknown" and not "no parameters"; the fetch
+        is retried once CATALOG_RETRY_SECONDS have passed.
         """
-        model_lower = self.model.lower()
-        for prefix, limit in self.MODEL_CONTEXT_SIZES.items():
-            if prefix in model_lower:
-                return limit
-        return 32000  # Conservative default for unknown models
+        async def fetch():
+            client = await self._get_client()
+            response = await client.get(
+                self.MODELS_URL,
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Accept": "application/json"
+                },
+                timeout=30
+            )
+            response.raise_for_status()
+            return {
+                m["id"]: (m.get("parameters") or [])
+                for m in response.json().get("data", [])
+                if m.get("id")
+            }
 
-    @classmethod
-    def get_session_cost(cls) -> tuple:
-        """
-        Get the current session cost and token usage.
+        return await type(self)._catalog.get(fetch)
 
-        Returns:
-            Tuple of (total_cost_usd, token_counts_dict)
-        """
-        return cls._session_cost, cls._session_tokens.copy()
+    def _pick_bot_overrides(self, advertised: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Map a bot's advertised parameters to the settings translation wants."""
+        overrides: Dict[str, Any] = {}
+        for param in advertised:
+            name = param.get("name")
+            schema = param.get("schema") or {}
 
-    @classmethod
-    def reset_session_cost(cls) -> None:
-        """Reset the session cost tracking."""
-        cls._session_cost = 0.0
-        cls._session_tokens = {"prompt": 0, "completion": 0}
+            if self.disable_thinking and name in self.REASONING_ENUM_PREFERENCES:
+                allowed = schema.get("enum") or []
+                for candidate in self.REASONING_ENUM_PREFERENCES[name]:
+                    if candidate in allowed:
+                        overrides[name] = candidate
+                        break
+            elif self.disable_thinking and name in self.REASONING_BUDGET_PARAMS:
+                minimum = schema.get("minimum", 0)
+                overrides[name] = minimum if isinstance(minimum, (int, float)) else 0
+            elif self.disable_thinking and name in self.REASONING_TOGGLE_PARAMS:
+                overrides[name] = False
+            elif self.disable_web_search and name in self.WEB_SEARCH_PARAMS:
+                overrides[name] = False
 
-    @classmethod
-    def set_cost_callback(cls, callback: Optional[Callable[[Dict[str, Any]], None]]) -> None:
-        """
-        Set a callback to receive cost updates after each API call.
+        return overrides
 
-        Args:
-            callback: Function that receives a dict with token usage info
-        """
-        cls._cost_callback = callback
+    def _overrides_key(self, model: Optional[str] = None) -> tuple:
+        return (model or self.model, self.disable_thinking, self.disable_web_search)
+
+    @property
+    def _overrides_cache_key(self) -> tuple:
+        return self._overrides_key()
+
+    async def _get_bot_overrides(self, model: Optional[str] = None) -> Dict[str, Any]:
+        """Return the request params that override this bot's costly defaults."""
+        model = model or self.model
+        if not (self.disable_thinking or self.disable_web_search):
+            return {}
+
+        cached = PoeProvider._bot_overrides.get(self._overrides_key(model))
+        if cached is not None:
+            return dict(cached)
+
+        catalog = await self._load_model_parameters()
+        if catalog is None:
+            return {}
+
+        overrides = self._pick_bot_overrides(catalog.get(model, []))
+        PoeProvider._bot_overrides[self._overrides_key(model)] = overrides
+        if overrides:
+            logger.info(f"Poe ({model}): bot defaults overridden: {overrides}")
+        return dict(overrides)
 
     # Known official providers to filter models (excludes community bots)
     # Note: Poe sometimes hosts models via intermediaries like "Novita AI", "Together AI", etc.
@@ -281,14 +380,14 @@ class PoeProvider(LLMProvider):
                 models.sort(key=lambda x: (x.get("owned_by", "zzz").lower(), x.get("id", "").lower()))
 
                 if models:
-                    print(f"✅ Poe: Loaded {len(models)} text models from API (filtered from {len(models_data)} total)")
+                    logger.info(f"Poe: loaded {len(models)} text models from API (filtered from {len(models_data)} total)")
                     return models
 
             # API error - fall back to static list
-            print(f"⚠️ Poe API returned status {response.status_code}, using fallback models")
+            logger.warning(f"Poe API returned status {response.status_code}, using fallback models")
 
         except Exception as e:
-            print(f"⚠️ Poe: Error fetching models: {e}, using fallback list")
+            logger.warning(f"Poe: error fetching models: {e}, using fallback list")
 
         # Fallback to static list
         return self._get_fallback_models()
@@ -306,168 +405,17 @@ class PoeProvider(LLMProvider):
 
     def _get_context_limit_for_model(self, model_name: str) -> int:
         """Get context limit for a specific model name."""
-        model_lower = model_name.lower()
-        for prefix, limit in self.MODEL_CONTEXT_SIZES.items():
-            if prefix in model_lower:
-                return limit
-        return 32000
+        return self._context_limit_for(model_name)
 
-    async def generate(
-        self,
-        prompt: str,
-        timeout: int = REQUEST_TIMEOUT,
-        system_prompt: Optional[str] = None
-    ) -> Optional[LLMResponse]:
-        """
-        Generate text using Poe API.
+    # ------------------------------------------------- chat-completions hooks
+    async def _optional_params(self, request: LLMRequest) -> Dict[str, Any]:
+        params = await super()._optional_params(request)
+        params.update(await self._get_bot_overrides(request.model))
+        return params
 
-        Args:
-            prompt: The user prompt (content to translate)
-            timeout: Request timeout in seconds
-            system_prompt: Optional system prompt (role/instructions)
-
-        Returns:
-            LLMResponse with content and token usage info, or None if failed
-
-        Raises:
-            ContextOverflowError: If input exceeds model's context window
-        """
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json"
-        }
-
-        # Build messages array
-        messages = []
-        if system_prompt:
-            messages.append({"role": "system", "content": system_prompt})
-        messages.append({"role": "user", "content": prompt})
-
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": False,
-            "temperature": 0.3,  # Lower temperature for translation consistency
-        }
-
-        client = await self._get_client()
-        for attempt in range(MAX_TRANSLATION_ATTEMPTS):
-            try:
-                response = await client.post(
-                    self.api_endpoint,
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout
-                )
-
-                # Handle specific error codes
-                if response.status_code == 401:
-                    print(f"❌ Poe: Invalid API key!")
-                    print(f"   Get your API key at: https://poe.com/api_key")
-                    return None
-
-                if response.status_code == 402:
-                    print(f"❌ Poe: Insufficient points/credits!")
-                    print(f"   Check your subscription at: https://poe.com/subscribe")
-                    return None
-
-                if self._is_rate_limited(response.status_code):
-                    wait_time = self._get_retry_wait(attempt, dict(response.headers))
-                    print(f"⚠️ Poe rate limited (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}), waiting {wait_time}s...")
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(wait_time)
-                        continue
-                    raise RateLimitError(
-                        f"Poe rate limit exceeded after {MAX_TRANSLATION_ATTEMPTS} attempts",
-                        retry_after=wait_time,
-                        provider="poe"
-                    )
-
-                response.raise_for_status()
-                result = response.json()
-
-                if "choices" not in result or len(result["choices"]) == 0:
-                    print(f"⚠️ Poe: Unexpected response format: {result}")
-                    return None
-
-                response_text = result["choices"][0].get("message", {}).get("content", "")
-
-                # Track token usage
-                usage = result.get("usage", {})
-                prompt_tokens = usage.get("prompt_tokens", 0)
-                completion_tokens = usage.get("completion_tokens", 0)
-
-                # Update session tracking
-                PoeProvider._session_tokens["prompt"] += prompt_tokens
-                PoeProvider._session_tokens["completion"] += completion_tokens
-
-                print(f"💬 Poe ({self.model}): {prompt_tokens}+{completion_tokens} tokens")
-
-                # Call cost callback if set
-                if PoeProvider._cost_callback:
-                    try:
-                        PoeProvider._cost_callback({
-                            "prompt_tokens": prompt_tokens,
-                            "completion_tokens": completion_tokens,
-                            "total_prompt_tokens": PoeProvider._session_tokens["prompt"],
-                            "total_completion_tokens": PoeProvider._session_tokens["completion"],
-                        })
-                    except Exception as cb_err:
-                        print(f"⚠️ Cost callback error: {cb_err}")
-
-                return LLMResponse(
-                    content=response_text,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    context_used=prompt_tokens + completion_tokens,
-                    context_limit=self._get_context_limit(),
-                    was_truncated=False
-                )
-
-            except httpx.TimeoutException as e:
-                print(f"Poe API Timeout (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except httpx.HTTPStatusError as e:
-                error_body = ""
-                error_message = str(e)
-                if hasattr(e, 'response') and hasattr(e.response, 'text'):
-                    error_body = e.response.text[:500]
-                    error_message = f"{e} - {error_body}"
-
-                if e.response.status_code == 404:
-                    print(f"❌ Poe: Bot '{self.model}' not found!")
-                    print(f"   Note: Only public bots are accessible via API")
-                    print(f"   Find bots at: https://poe.com/explore")
-                elif e.response.status_code not in [401, 402, 429]:  # Already handled above
-                    print(f"Poe API HTTP Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                    print(f"Response details: Status {e.response.status_code}, Body: {error_body}...")
-
-                # Detect context overflow errors
-                if self._is_context_overflow(error_message):
-                    raise ContextOverflowError(f"Poe context overflow: {error_message}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except json.JSONDecodeError as e:
-                print(f"Poe API JSON Decode Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-            except Exception as e:
-                print(f"Poe API Unknown Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {e}")
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-                return None
-
-        return None
+    def _on_optional_params_rejected(self, rejected: Iterable[str], request: LLMRequest) -> None:
+        # The bot genuinely rejects one of our overrides: stop sending them
+        # for the rest of the run.
+        key = self._overrides_key(request.model)
+        if any(name in (PoeProvider._bot_overrides.get(key) or {}) for name in rejected):
+            PoeProvider._bot_overrides[key] = {}

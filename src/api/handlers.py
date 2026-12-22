@@ -1,620 +1,450 @@
 """
-Translation job handlers and processing logic
+Web adapter of the job runner.
+
+``perform_actual_translation`` hands a job to :class:`src.core.job.runner.JobRunner`
+with web sinks: the state manager (in-memory job registry) and Socket.IO. All
+orchestration (prepare, translate / refine / term fix, verdict, checkpoint
+status, rate-limit pause and auto-resume, cleanup, notifications) lives in the
+runner and is shared with the CLI.
 """
-import os
-import re
-import time
 import asyncio
-import tempfile
+import logging
+import os
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
-from src.utils.unified_logger import setup_web_logger, LogType
-from src.utils.file_utils import get_unique_output_path, generate_tts_for_translation
-from src.core.llm import OpenRouterProvider
-from src.core.llm.exceptions import RateLimitError
-from src.core.adapters import translate_file
-from src.tts.tts_config import TTSConfig
+from src.core.job import JobConfig, JobResult, JobStatus
+from src.core.job.runner import JobRunner, JobSinks
+from src.core.progress import snapshot_from_job_stats
+from src.utils.file_utils import generate_tts_for_translation, get_unique_output_path
+from src.utils.unified_logger import LogType, create_job_logger
+from .services.path_validator import PathValidator
 from .websocket import emit_update
 
+# Diagnostics that must never reach the user-facing job log.
+_logger = logging.getLogger("api.handlers")
 
-def run_translation_async_wrapper(translation_id, config, state_manager, output_dir, socketio):
-    """
-    Wrapper for running translation in async context
-    
-    Args:
-        translation_id (str): Translation job ID
-        config (dict): Translation configuration
-        state_manager: State manager instance
-        output_dir (str): Output directory path
-        socketio: SocketIO instance
-    """
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(perform_actual_translation(translation_id, config, state_manager, output_dir, socketio))
-    except Exception as e:
-        error_msg = f"Uncaught major error in translation wrapper {translation_id}: {str(e)}"
-        if state_manager.exists(translation_id):
-            state_manager.set_translation_field(translation_id, 'status', 'error')
-            state_manager.set_translation_field(translation_id, 'error', error_msg)
-            logs = state_manager.get_translation_field(translation_id, 'logs')
-            if logs is None:
-                logs = []
-            logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] CRITICAL WRAPPER ERROR: {error_msg}")
-            state_manager.set_translation_field(translation_id, 'logs', logs)
-            emit_update(socketio, translation_id, {'error': error_msg, 'status': 'error', 'log': f"CRITICAL WRAPPER ERROR: {error_msg}"}, state_manager)
-    finally:
-        loop.close()
+# Longest string kept per field of a stored log entry's data. LLM request and
+# response entries carry whole prompts and responses; the live view already
+# received them in full over WebSocket, the stored copy only feeds the status
+# endpoint.
+_STORED_LOG_FIELD_MAX_CHARS = 2000
+
+# Engine log keys that are debug noise in the web log.
+_SKIPPED_LOG_KEYS = ("llm_prompt_debug", "llm_raw_response_preview")
 
 
-async def perform_actual_translation(translation_id, config, state_manager, output_dir, socketio):
+def resolve_output_path(output_dir, output_filename, is_resume):
+    """The file a web run writes to, inside ``output_dir``.
+
+    A fresh job never overwrites (a " (1)" suffix); a resume rewrites the file
+    the previous pass produced. The name is reduced to a safe bare filename
+    and must resolve inside ``output_dir`` (ValueError otherwise).
     """
-    Perform the actual translation job
-    
-    Args:
-        translation_id (str): Translation job ID
-        config (dict): Translation configuration
-        state_manager: State manager instance
-        output_dir (str): Output directory path
-        socketio: SocketIO instance
-    """
-    if not state_manager.exists(translation_id):
+    path = str(PathValidator.resolve_output_file(output_dir, output_filename))
+    return path if is_resume else get_unique_output_path(path)
+
+
+def _compact_log_entry(log_entry):
+    """Return a copy of ``log_entry`` with long data strings truncated."""
+    data = log_entry.get('data') if isinstance(log_entry, dict) else None
+    if not isinstance(data, dict):
+        return log_entry
+    compact = {}
+    for key, value in data.items():
+        if isinstance(value, str) and len(value) > _STORED_LOG_FIELD_MAX_CHARS:
+            value = value[:_STORED_LOG_FIELD_MAX_CHARS] + ' [...]'
+        compact[key] = value
+    return {**log_entry, 'data': compact}
+
+
+def _store_log_entry(state_manager, translation_id, entry):
+    """Append to the job's in-memory log (bounded by the state manager)."""
+    append = getattr(state_manager, 'append_log', None)
+    if append is not None:
+        append(translation_id, entry)
         return
+    logs = state_manager.get_translation_field(translation_id, 'logs') or []
+    logs.append(entry)
+    state_manager.set_translation_field(translation_id, 'logs', logs)
 
-    state_manager.set_translation_field(translation_id, 'status', 'running')
-    emit_update(socketio, translation_id, {'status': 'running', 'log': 'Translation task started by worker.'}, state_manager)
 
-    def should_interrupt_current_task():
-        if state_manager.exists(translation_id) and state_manager.get_translation_field(translation_id, 'interrupted'):
-            _log_message_callback("interruption_check", f"Interruption signal detected for job {translation_id}. Halting processing.")
-            return True
-        return False
+def _mark_job_error_in_db(state_manager, translation_id, checkpoint_manager=None):
+    """Record a terminal 'error' status in SQLite, never raising (a row left
+    at 'running' is excluded from the resumable list until a restart)."""
+    try:
+        manager = checkpoint_manager or state_manager.get_checkpoint_manager()
+        if manager is not None:
+            manager.mark_error(translation_id)
+    except Exception as exc:  # pragma: no cover - best effort only
+        _logger.warning("Could not mark job %s as error in the database: %s", translation_id, exc)
 
-    # Setup unified logger for web interface
-    def web_callback(log_entry):
-        """Callback for WebSocket emission"""
-        logs = state_manager.get_translation_field(translation_id, 'logs')
-        if logs is None:
-            logs = []
-        logs.append(log_entry)
-        state_manager.set_translation_field(translation_id, 'logs', logs)
-        # Send full log entry for structured processing on client side
-        emit_update(socketio, translation_id, {'log': log_entry['message'], 'log_entry': log_entry}, state_manager)
-    
-    def storage_callback(log_entry):
-        """Callback for storing logs"""
-        logs = state_manager.get_translation_field(translation_id, 'logs')
-        if logs is None:
-            logs = []
-        logs.append(log_entry)
-        state_manager.set_translation_field(translation_id, 'logs', logs)
-    
-    logger = setup_web_logger(web_callback, storage_callback)
-    
-    def _log_message_callback(message_key_from_translate_module, message_content="", data=None):
-        """Legacy callback wrapper for backward compatibility"""
-        # Skip debug messages for web interface
-        if message_key_from_translate_module in ["llm_prompt_debug", "llm_raw_response_preview"]:
+
+class WebJobSinks(JobSinks):
+    """Runner sinks for a web job: state manager + Socket.IO + a per-job logger."""
+
+    def __init__(self, translation_id, state_manager, socketio):
+        self.translation_id = translation_id
+        self.state = state_manager
+        self.socketio = socketio
+        # Monotonic floor on the canonical percent: the bar never moves back,
+        # across the translate -> refine boundary included.
+        self._progress_floor = 0.0
+        # The logger calls both callbacks for every entry: the web callback
+        # only emits (full entry), the storage callback keeps a compact copy.
+        # A logger of its own: concurrent jobs never cross-log.
+        self.logger = create_job_logger(self._web_log, self._store_log)
+
+    # -- logging -----------------------------------------------------------
+
+    def _web_log(self, log_entry):
+        self._emit({'log': log_entry['message'], 'log_entry': log_entry})
+
+    def _store_log(self, log_entry):
+        _store_log_entry(self.state, self.translation_id, _compact_log_entry(log_entry))
+
+    def log(self, key, message="", data=None):
+        if key in _SKIPPED_LOG_KEYS:
             return
-        
-        # Handle structured data from new logging system
+        logger = self.logger
         if data and isinstance(data, dict):
             log_type = data.get('type')
             if log_type == 'llm_request':
                 logger.debug("LLM Request", LogType.LLM_REQUEST, data)
             elif log_type == 'llm_response':
-                # Use INFO level to ensure translation preview works even when DEBUG_MODE=false
+                # INFO so the translation preview works with DEBUG_MODE off.
                 logger.info("LLM Response", LogType.LLM_RESPONSE, data)
             elif log_type == 'refinement_request':
-                # Refinement uses same log type as LLM request for UI display
                 logger.debug("Refinement Request", LogType.LLM_REQUEST, data)
             elif log_type == 'refinement_response':
-                # Refinement uses same log type as LLM response for UI display
-                # Use INFO level to ensure translation preview works even when DEBUG_MODE=false
                 logger.info("Refinement Response", LogType.LLM_RESPONSE, data)
             elif log_type == 'progress':
                 logger.info("Progress Update", LogType.PROGRESS, data)
             else:
-                logger.info(message_content, data=data)
+                logger.info(message, data=data)
+        elif "error" in key.lower():
+            logger.error(message)
+        elif "warning" in key.lower():
+            logger.warning(message)
         else:
-            # Map specific message patterns to appropriate log types
-            if "error" in message_key_from_translate_module.lower():
-                logger.error(message_content)
-            elif "warning" in message_key_from_translate_module.lower():
-                logger.warning(message_content)
+            logger.info(message)
+
+    # -- state -------------------------------------------------------------
+
+    def _emit(self, payload):
+        emit_update(self.socketio, self.translation_id, payload, self.state)
+
+    def _socket_event(self, name, payload):
+        if self.socketio is not None:
+            self.socketio.emit(name, payload, namespace='/')
+
+    def _exists(self):
+        return self.state.exists(self.translation_id)
+
+    def emit_stats(self, stats):
+        """Merge, derive the canonical ``percent`` / ``phase`` from the merged
+        job stats (the one place they are derived), emit."""
+        if not self._exists():
+            return
+
+        def finalize(current):
+            current['elapsed_time'] = time.time() - current.get('start_time', time.time())
+            snapshot = snapshot_from_job_stats(current).to_dict()
+            if snapshot['percent'] < self._progress_floor:
+                snapshot['percent'] = self._progress_floor
             else:
-                logger.info(message_content)
+                self._progress_floor = snapshot['percent']
+            current.update(snapshot)
 
-    def _update_translation_stats_callback(new_stats_dict):
-        if state_manager.exists(translation_id):
-            state_manager.update_stats(translation_id, new_stats_dict)
-            current_stats = state_manager.get_translation_field(translation_id, 'stats') or {}
-            current_stats['elapsed_time'] = time.time() - current_stats.get('start_time', time.time())
-            state_manager.set_translation_field(translation_id, 'stats', current_stats)
-            emit_update(socketio, translation_id, {'stats': current_stats}, state_manager)
+        merged = self._merge_stats(stats, finalize)
+        if merged is None:
+            return
+        self._emit({'stats': merged})
+        total = merged.get('total_chunks', 0)
+        if total > 0:
+            self.logger.update_progress(merged.get('completed_chunks', 0), total)
 
-            # Update logger progress for CLI display
-            completed = current_stats.get('completed_chunks', 0)
-            total = current_stats.get('total_chunks', 0)
-            if total > 0:
-                logger.update_progress(completed, total)
+    def record_elapsed(self, elapsed):
+        """Fold the final elapsed time into the stored stats without an emit:
+        the terminal payload (job_finished) carries the merged stats, so a
+        separate progress payload would repeat the same 100% tick."""
+        if not self._exists():
+            return
 
-    def _openrouter_cost_callback(cost_data):
-        """Callback to update OpenRouter cost information in real-time"""
-        if state_manager.exists(translation_id):
-            state_manager.update_stats(translation_id, {
+        def finalize(current):
+            current['elapsed_time'] = time.time() - current.get('start_time', time.time())
+
+        self._merge_stats({}, finalize)
+
+    def _merge_stats(self, stats, finalize):
+        merge = getattr(self.state, 'merge_stats', None)
+        if merge is not None:
+            return merge(self.translation_id, stats, finalize)
+        # Minimal state managers (tests).
+        self.state.update_stats(self.translation_id, stats)
+        current = dict(self.state.get_translation_field(self.translation_id, 'stats') or {})
+        finalize(current)
+        self.state.set_translation_field(self.translation_id, 'stats', current)
+        return current
+
+    def current_stats(self):
+        get = getattr(self.state, 'get_stats', None)
+        if get is not None:
+            return get(self.translation_id)
+        return dict(self.state.get_translation_field(self.translation_id, 'stats') or {})
+
+    def is_interrupted(self):
+        return bool(self._exists() and self.state.get_translation_field(self.translation_id, 'interrupted'))
+
+    def set_status(self, status, message=None):
+        if not self._exists():
+            return
+        self.state.set_translation_field(self.translation_id, 'status', status)
+        payload = {'status': status}
+        if message:
+            payload['log'] = message
+        self._emit(payload)
+
+    def job_changed(self, job):
+        if self._exists():
+            self.state.set_translation_field(self.translation_id, 'config', job.to_persisted())
+
+    def job_started(self, job, is_resume):
+        self.logger.info("Translation Started", LogType.TRANSLATION_START, {
+            'source_lang': job.source_language,
+            'target_lang': job.target_language,
+            'file_type': job.file_type.upper(),
+            'model': job.model,
+            'translation_id': self.translation_id,
+            'output_file': job.output_filename,
+            'api_endpoint': job.endpoint,
+            'chunk_size': job.max_tokens_per_chunk or 'default',
+        })
+
+    def on_cost(self, cost_data):
+        """No emit here: this runs on the provider call, and an emit could
+        overtake the stats emit on the wire. The next stats emit carries it."""
+        if self._exists():
+            self.state.update_stats(self.translation_id, {
                 'openrouter_cost': cost_data['session_cost'],
                 'openrouter_prompt_tokens': cost_data['total_prompt_tokens'],
-                'openrouter_completion_tokens': cost_data['total_completion_tokens']
+                'openrouter_completion_tokens': cost_data['total_completion_tokens'],
+                'openrouter_cost_estimated': cost_data.get('cost_is_estimated', False),
             })
-            current_stats = state_manager.get_translation_field(translation_id, 'stats') or {}
-            current_stats['elapsed_time'] = time.time() - current_stats.get('start_time', time.time())
-            emit_update(socketio, translation_id, {'stats': current_stats}, state_manager)
 
-    # Setup OpenRouter cost callback if using OpenRouter provider
-    if config.get('llm_provider') == 'openrouter':
-        OpenRouterProvider.reset_session_cost()
-        OpenRouterProvider.set_cost_callback(_openrouter_cost_callback)
+    # -- terminal outcomes -------------------------------------------------
 
-    # Get checkpoint manager and handle resume
-    checkpoint_manager = state_manager.get_checkpoint_manager()
-    resume_from_index = config.get('resume_from_index', 0)
-    is_resume = config.get('is_resume', False)
+    def job_finished(self, job, result: JobResult, elapsed):
+        if not self._exists():
+            return
+        tid = self.translation_id
+        output_path = result.output_path or job.output_path
+        status = result.status.web_status
+        file_type_upper = job.file_type.upper()
+        if os.path.exists(output_path) and status != 'error':
+            self.state.set_translation_field(tid, 'result', f"[{file_type_upper} file translated - download to view]")
+        elif not os.path.exists(output_path):
+            self.state.set_translation_field(
+                tid, 'result',
+                f"[{file_type_upper} file (partially) translated - content not loaded for preview or write failed]")
+        self.state.set_translation_field(tid, 'output_filepath', output_path)
+        self.state.set_translation_field(tid, 'status', status)
+        if result.error and status == 'error':
+            self.state.set_translation_field(tid, 'error', result.error)
+            if result.verdict and result.verdict.nothing_translated:
+                self.state.set_translation_field(tid, 'error_code', 'nothing_translated')
 
-    try:
-        # Create checkpoint for new jobs (not for resumed jobs)
-        if not is_resume:
-            file_type = config['file_type']
-            input_file_path = config.get('file_path')
-            checkpoint_manager.start_job(
-                translation_id,
-                file_type,
-                config,
-                input_file_path
-            )
-
-        # PHASE 2: Configuration validation is now handled by AdaptiveContextManager during translation
-
-        # Generate unique output filename to avoid overwriting
-        tentative_output_path = os.path.join(output_dir, config['output_filename'])
-        output_filepath_on_server = get_unique_output_path(tentative_output_path)
-
-        # Update config with the actual filename (may have been modified)
-        actual_output_filename = os.path.basename(output_filepath_on_server)
-        if actual_output_filename != config['output_filename']:
-            _log_message_callback("output_filename_modified",
-                f"ℹ️ Output filename modified to avoid overwriting: {config['output_filename']} → {actual_output_filename}")
-            config['output_filename'] = actual_output_filename
-
-        # Log translation start with unified logger
-        logger.info("Translation Started", LogType.TRANSLATION_START, {
-            'source_lang': config['source_language'],
-            'target_lang': config['target_language'],
-            'file_type': config['file_type'].upper(),
-            'model': config['model'],
-            'translation_id': translation_id,
-            'output_file': config['output_filename'],
-            'api_endpoint': config['llm_api_endpoint'],
-            'chunk_size': config.get('chunk_size', 'default')
-        })
-        
-        input_path_for_translate_module = config.get('file_path')
-
-        # Handle special case for TXT with inline text content (no file upload)
-        temp_txt_file_path = None
-        if config['file_type'] == 'txt' and 'text' in config and input_path_for_translate_module is None:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False, suffix=".txt", dir=output_dir) as tmp_f:
-                tmp_f.write(config['text'])
-                temp_txt_file_path = tmp_f.name
-            input_path_for_translate_module = temp_txt_file_path
-
-        # Validate input file path
-        if not input_path_for_translate_module:
-            _log_message_callback("error_no_path", f"❌ {config['file_type'].upper()} translation requires a file path from upload.")
-            raise Exception(f"{config['file_type'].upper()} translation requires a file_path.")
-
-        # Read custom instruction file if specified
-        custom_instructions_content = ""
-        custom_instruction_file = config.get('prompt_options', {}).get('custom_instruction_file', '')
-
-        if custom_instruction_file:
-            try:
-                project_root = Path(os.getcwd())
-                custom_instructions_dir = project_root / 'Custom_Instructions'
-
-                # Security: validate filename pattern (prevent directory traversal)
-                safe_filename_pattern = r'^[a-zA-Z0-9_\-\.]+\.txt$'
-                if re.match(safe_filename_pattern, custom_instruction_file):
-                    file_path = custom_instructions_dir / custom_instruction_file
-
-                    # Security: ensure file is within Custom_Instructions folder
-                    try:
-                        file_path.resolve().relative_to(custom_instructions_dir.resolve())
-
-                        if file_path.exists() and file_path.is_file():
-                            with open(file_path, 'r', encoding='utf-8') as f:
-                                custom_instructions_content = f.read().strip()
-
-                            if custom_instructions_content:
-                                _log_message_callback("custom_instructions", f"📝 Loaded custom instructions: {custom_instruction_file}")
-                    except ValueError:
-                        pass  # Silently ignore invalid paths (security requirement)
-            except Exception as e:
-                pass  # Silently ignore errors (requirement from plan)
-
-        # Inject custom instructions into prompt_options
-        if custom_instructions_content:
-            # Ensure prompt_options exists
-            if 'prompt_options' not in config:
-                config['prompt_options'] = {}
-
-            # For refinement prompts (existing mechanism - already fully supported)
-            config['prompt_options']['refinement_instructions'] = custom_instructions_content
-            # For translation prompts (new)
-            config['prompt_options']['custom_instructions'] = custom_instructions_content
-
-        # Use unified adapter-based translation
-        await translate_file(
-            input_filepath=input_path_for_translate_module,
-            output_filepath=output_filepath_on_server,
-            source_language=config['source_language'],
-            target_language=config['target_language'],
-            model_name=config['model'],
-            llm_provider=config.get('llm_provider', 'ollama'),
-            checkpoint_manager=checkpoint_manager,
-            translation_id=translation_id,
-            log_callback=_log_message_callback,
-            stats_callback=_update_translation_stats_callback,
-            check_interruption_callback=should_interrupt_current_task,
-            resume_from_index=resume_from_index,
-            llm_api_endpoint=config['llm_api_endpoint'],
-            gemini_api_key=config.get('gemini_api_key', ''),
-            openai_api_key=config.get('openai_api_key', ''),
-            openrouter_api_key=config.get('openrouter_api_key', ''),
-            mistral_api_key=config.get('mistral_api_key', ''),
-            deepseek_api_key=config.get('deepseek_api_key', ''),
-            poe_api_key=config.get('poe_api_key', ''),
-            nim_api_key=config.get('nim_api_key', ''),
-            context_window=config.get('context_window', 2048),
-            auto_adjust_context=config.get('auto_adjust_context', True),
-            min_chunk_size=config.get('min_chunk_size', 5),
-            prompt_options=config.get('prompt_options', {}),
-            bilingual_output=config.get('bilingual_output', False)
-        )
-
-        # Set result message based on file type
-        file_type_upper = config['file_type'].upper()
-        if os.path.exists(output_filepath_on_server) and state_manager.get_translation_field(translation_id, 'status') not in ['error', 'interrupted_before_save']:
-            state_manager.set_translation_field(translation_id, 'result', f"[{file_type_upper} file translated - download to view]")
-        elif not os.path.exists(output_filepath_on_server):
-            state_manager.set_translation_field(translation_id, 'result', f"[{file_type_upper} file (partially) translated - content not loaded for preview or write failed]")
-
-        # Clean up temporary text file if created
-        if temp_txt_file_path and os.path.exists(temp_txt_file_path):
-            os.remove(temp_txt_file_path)
-
-        state_manager.set_translation_field(translation_id, 'output_filepath', output_filepath_on_server)
-
-        stats = state_manager.get_translation_field(translation_id, 'stats') or {}
-        elapsed_time = time.time() - stats.get('start_time', time.time())
-        _update_translation_stats_callback({'elapsed_time': elapsed_time})
-
-        final_status_payload = {
-            'result': state_manager.get_translation_field(translation_id, 'result'),
-            'output_filename': config['output_filename'],
-            'file_type': config['file_type']
+        payload = {
+            'result': self.state.get_translation_field(tid, 'result'),
+            'output_filename': job.output_filename,
+            'output_dir': os.path.dirname(os.path.abspath(output_path)),
+            'file_type': job.file_type,
+            # A partial job keeps its checkpoint; the completion card offers a
+            # retry on another model, seeded with this. Never an API key.
+            'translation_id': tid,
+            'model': job.model,
+            'llm_provider': job.llm_provider,
+            'status': status,
         }
-
-        if state_manager.get_translation_field(translation_id, 'interrupted'):
-            state_manager.set_translation_field(translation_id, 'status', 'interrupted')
-            _log_message_callback("summary_interrupted", f"🛑 Translation interrupted - partial result saved ({elapsed_time:.2f}s)")
-            final_status_payload['status'] = 'interrupted'
-
-            # Mark checkpoint as interrupted in database
-            checkpoint_manager.mark_interrupted(translation_id)
-
-            # Emit checkpoint_created event to trigger UI update
-            socketio.emit('checkpoint_created', {
-                'translation_id': translation_id,
+        if job.endpoint:
+            payload['llm_api_endpoint'] = job.endpoint
+        if status == 'error':
+            payload['error'] = result.error
+            if result.verdict and result.verdict.nothing_translated:
+                # The run finished but no unit got a translation: the UI
+                # shows its own localized message, and the job is resumable.
+                payload['error_code'] = 'nothing_translated'
+        if result.status is JobStatus.INTERRUPTED:
+            self._socket_event('checkpoint_created', {
+                'translation_id': tid,
                 'status': 'interrupted',
-                'message': 'Translation paused - checkpoint created'
-            }, namespace='/')
+                'message': 'Translation paused - checkpoint created',
+            })
+        payload['stats'] = self.current_stats()
+        self._emit(payload)
+        if os.path.exists(output_path) and status in ('completed', 'interrupted', 'partial'):
+            self._socket_event('file_list_changed', {'reason': status, 'filename': job.output_filename})
 
-            # DON'T clean up uploaded file on interruption - keep it for resume capability
-            # The file will be preserved in the job-specific directory by checkpoint_manager
-            # Only clean up if the preserved file exists (meaning backup was successful)
-            preserved_path = config.get('preserved_input_path')
-            if preserved_path and Path(preserved_path).exists():
-                # Preserved file exists, we can safely delete the original upload
-                if 'file_path' in config and config['file_path']:
-                    uploaded_file_path = config['file_path']
-                    upload_path = Path(uploaded_file_path)
+    def job_rate_limited(self, job, message):
+        if not self._exists():
+            return
+        tid = self.translation_id
+        self.state.set_translation_field(tid, 'status', 'rate_limited')
+        self.state.set_translation_field(tid, 'interrupted', True)
+        self._emit({
+            'status': 'rate_limited',
+            'log': message,
+            'result': self.state.get_translation_field(tid, 'result') or "Translation paused (rate limited)",
+        })
+        self._socket_event('checkpoint_created', {
+            'translation_id': tid, 'status': 'rate_limited', 'message': message,
+        })
+        output_path = self.state.get_translation_field(tid, 'output_filepath') or job.output_path
+        if output_path and os.path.exists(output_path):
+            self._socket_event('file_list_changed', {'reason': 'rate_limited', 'filename': job.output_filename})
 
-                    if upload_path.exists() and upload_path != Path(preserved_path):
-                        try:
-                            # Only delete if it's in the uploads directory root (not in a job subdirectory)
-                            uploads_dir = Path(output_dir) / 'uploads'
-                            resolved_path = upload_path.resolve()
+    def job_failed(self, job, error):
+        if not self._exists():
+            return
+        tid = self.translation_id
+        self.state.set_translation_field(tid, 'status', 'error')
+        self.state.set_translation_field(tid, 'error', error)
+        self._emit({
+            'error': error,
+            'status': 'error',
+            'result': self.state.get_translation_field(tid, 'result') or f"Translation failed: {error}",
+        })
 
-                            # Check if file is directly in uploads/ (not in a job subdirectory)
-                            if resolved_path.parent.resolve() == uploads_dir.resolve():
-                                upload_path.unlink()
-                                _log_message_callback("cleanup_uploaded_file", f"🗑️ Cleaned up uploaded source file (preserved copy exists): {upload_path.name}")
-                            else:
-                                _log_message_callback("cleanup_skipped", f"ℹ️ Skipped cleanup - file is not in uploads root directory")
-                        except Exception as e:
-                            _log_message_callback("cleanup_error", f"⚠️ Could not delete uploaded file {upload_path.name}: {str(e)}")
-                else:
-                    _log_message_callback("cleanup_info", "ℹ️ Original upload file not found or already cleaned up")
-            else:
-                _log_message_callback("cleanup_skipped_no_preserve", "ℹ️ Skipped cleanup - preserved file not found, keeping original for resume")
+    async def run_tts(self, job, output_path):
+        await _perform_tts_generation(self.translation_id, job, output_path, self.state,
+                                      self.socketio, self.log)
 
-        elif state_manager.get_translation_field(translation_id, 'status') != 'error':
-            state_manager.set_translation_field(translation_id, 'status', 'completed')
 
-            # Get stats for consolidated message
-            final_stats = stats
-            stats_summary = ""
-            if config['file_type'] == 'txt' or (config['file_type'] == 'epub' and stats.get('total_chunks', 0) > 0):
-                completed = final_stats.get('completed_chunks', 0)
-                failed = final_stats.get('failed_chunks', 0)
-                total = final_stats.get('total_chunks', 0)
-                stats_summary = f" | {completed}/{total} chunks"
-                if failed > 0:
-                    stats_summary += f" ({failed} failed)"
-            elif config['file_type'] == 'srt' and stats.get('total_subtitles', 0) > 0:
-                completed = final_stats.get('completed_subtitles', 0)
-                failed = final_stats.get('failed_subtitles', 0)
-                total = final_stats.get('total_subtitles', 0)
-                stats_summary = f" | {completed}/{total} subtitles"
-                if failed > 0:
-                    stats_summary += f" ({failed} failed)"
+def run_translation_async_wrapper(translation_id, job, state_manager, output_dir, socketio,
+                                  is_resume=False):
+    """Thread body of a web job: its own event loop, one worker per job."""
+    # The worker registry keeps a second worker off this job for as long as
+    # this thread lives (auto-resume waits included). The resume route claims
+    # the slot before starting us; a fresh job is recorded here.
+    mark_active = getattr(state_manager, 'mark_worker_active', None)
+    if mark_active is not None:
+        mark_active(translation_id)
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        _run_worker_loop(loop, translation_id, job, state_manager, output_dir, socketio, is_resume)
+    finally:
+        release = getattr(state_manager, 'release_worker', None)
+        if release is not None:
+            release(translation_id)
 
-            # Single consolidated completion message
-            _log_message_callback("summary_completed", f"✅ Translation completed in {elapsed_time:.2f}s{stats_summary}")
 
-            final_status_payload['status'] = 'completed'
-
-            # Cleanup completed job checkpoint (automatic immediate cleanup)
-            checkpoint_manager.cleanup_completed_job(translation_id)
-
-            # Clean up uploaded file if it exists and is in the uploads directory
-            # On completion, we can safely delete the original upload file
-            if 'file_path' in config and config['file_path']:
-                uploaded_file_path = config['file_path']
-                # Convert to Path object for reliable path operations
-                upload_path = Path(uploaded_file_path)
-
-                # Check if file exists
-                if upload_path.exists():
-                    try:
-                        # Only delete if it's in the uploads directory root (not in a job subdirectory)
-                        uploads_dir = Path(output_dir) / 'uploads'
-                        resolved_path = upload_path.resolve()
-
-                        # Check if file is directly in uploads/ (not in a job subdirectory)
-                        if resolved_path.parent.resolve() == uploads_dir.resolve():
-                            upload_path.unlink()
-                            # Removed verbose cleanup message - file cleanup is automatic
-                    except Exception as e:
-                        _log_message_callback("cleanup_error", f"⚠️ Could not delete uploaded file {upload_path.name}: {str(e)}")
-        else:
-            _log_message_callback("summary_error_final", f"❌ Translation finished with errors ({elapsed_time:.2f}s)")
-            final_status_payload['status'] = 'error'
-            final_status_payload['error'] = state_manager.get_translation_field(translation_id, 'error') or 'Unknown error during finalization.'
-
-        # Stats are now included in the consolidated completion message above
-
-        # Log OpenRouter cost summary if applicable
-        if config.get('llm_provider') == 'openrouter':
-            cost = stats.get('openrouter_cost', 0.0)
-            prompt_tokens = stats.get('openrouter_prompt_tokens', 0)
-            completion_tokens = stats.get('openrouter_completion_tokens', 0)
-            total_tokens = prompt_tokens + completion_tokens
-            if cost > 0 or total_tokens > 0:
-                _log_message_callback("openrouter_cost_final",
-                    f"💰 OpenRouter Cost: ${cost:.4f} | Tokens: {total_tokens:,} ({prompt_tokens:,} prompt + {completion_tokens:,} completion)")
-            # Clear the callback to avoid memory leaks
-            OpenRouterProvider.set_cost_callback(None)
-
-        # TTS Generation (if enabled and translation completed successfully)
-        if config.get('tts_enabled') and final_status_payload.get('status') == 'completed':
-            await _perform_tts_generation(
-                translation_id,
-                config,
-                output_filepath_on_server,
-                state_manager,
-                socketio,
-                _log_message_callback
-            )
-
-        emit_update(socketio, translation_id, final_status_payload, state_manager)
-
-        # Trigger file list refresh in the frontend if a file was saved
-        if os.path.exists(output_filepath_on_server) and final_status_payload['status'] in ['completed', 'interrupted']:
-            socketio.emit('file_list_changed', {
-                'reason': final_status_payload['status'],
-                'filename': config.get('output_filename', 'unknown')
-            }, namespace='/')
-
-    except RateLimitError as e:
-        # Auto-pause on rate limit — save checkpoint so user can resume later
-        retry_msg = f" Retry suggested after ~{e.retry_after}s." if e.retry_after else ""
-        provider_name = e.provider or config.get('llm_provider', 'API')
-        pause_msg = f"⏸️ Rate limited by {provider_name}.{retry_msg} Translation auto-paused — you can resume when ready."
-
-        _log_message_callback("rate_limit_auto_pause", pause_msg)
-
-        if state_manager.exists(translation_id):
-            state_manager.set_translation_field(translation_id, 'status', 'rate_limited')
-            state_manager.set_translation_field(translation_id, 'interrupted', True)
-
-            # Mark checkpoint as interrupted so it appears in resumable jobs
-            checkpoint_manager.mark_interrupted(translation_id)
-
-            stats = state_manager.get_translation_field(translation_id, 'stats') or {}
-            elapsed_time = time.time() - stats.get('start_time', time.time())
-            _update_translation_stats_callback({'elapsed_time': elapsed_time})
-
-            # Emit rate_limited status + checkpoint_created for UI
-            emit_update(socketio, translation_id, {
-                'status': 'rate_limited',
-                'log': pause_msg,
-                'result': state_manager.get_translation_field(translation_id, 'result') or f"Translation paused (rate limited)"
-            }, state_manager)
-
-            socketio.emit('checkpoint_created', {
-                'translation_id': translation_id,
-                'status': 'rate_limited',
-                'message': pause_msg
-            }, namespace='/')
-
-            # Trigger file list refresh for partial output
-            output_filepath = state_manager.get_translation_field(translation_id, 'output_filepath')
-            if output_filepath and os.path.exists(output_filepath):
-                socketio.emit('file_list_changed', {
-                    'reason': 'rate_limited',
-                    'filename': config.get('output_filename', 'unknown')
-                }, namespace='/')
-
+def _run_worker_loop(loop, translation_id, job, state_manager, output_dir, socketio, is_resume=False):
+    try:
+        loop.run_until_complete(perform_actual_translation(
+            translation_id, job, state_manager, output_dir, socketio, is_resume=is_resume))
     except Exception as e:
-        critical_error_msg = f"Critical error during translation task ({translation_id}): {str(e)}"
-        _log_message_callback("critical_error_perform_task", critical_error_msg)
-        import traceback
-        tb_str = traceback.format_exc()
-        _log_message_callback("critical_error_perform_task_traceback", tb_str)
-
+        error_msg = f"Uncaught major error in translation wrapper {translation_id}: {str(e)}"
         if state_manager.exists(translation_id):
             state_manager.set_translation_field(translation_id, 'status', 'error')
-            state_manager.set_translation_field(translation_id, 'error', critical_error_msg)
+            state_manager.set_translation_field(translation_id, 'error', error_msg)
+            _store_log_entry(
+                state_manager, translation_id,
+                f"[{datetime.now().strftime('%H:%M:%S')}] CRITICAL WRAPPER ERROR: {error_msg}")
+            emit_update(socketio, translation_id, {'error': error_msg, 'status': 'error',
+                                                   'log': f"CRITICAL WRAPPER ERROR: {error_msg}"},
+                        state_manager)
+            _mark_job_error_in_db(state_manager, translation_id)
+    finally:
+        loop.close()
 
-            emit_update(socketio, translation_id, {
-                'error': critical_error_msg,
-                'status': 'error',
-                'result': state_manager.get_translation_field(translation_id, 'result') or f"Translation failed: {critical_error_msg}"
-            }, state_manager)
 
-
-async def _perform_tts_generation(translation_id, config, output_filepath, state_manager, socketio, log_callback):
-    """
-    Perform TTS generation after successful translation.
+async def perform_actual_translation(translation_id, job, state_manager, output_dir, socketio,
+                                     is_resume=False):
+    """Run one web job through the shared :class:`JobRunner`.
 
     Args:
-        translation_id: Translation job ID
-        config: Translation configuration dict
-        output_filepath: Path to the translated file
-        state_manager: State manager instance
-        socketio: SocketIO instance for WebSocket events
-        log_callback: Logging callback function
+        translation_id: Job id.
+        job: The :class:`JobConfig` (or its persisted dict form, keys from .env).
+        state_manager: The in-memory job registry.
+        output_dir: Server output directory (uploads live in ``<output_dir>/uploads``).
+        socketio: Socket.IO server, or None.
+        is_resume: Continue the stored job instead of starting it.
     """
+    if not state_manager.exists(translation_id):
+        return None
+    if not isinstance(job, JobConfig):
+        job = JobConfig.from_persisted(job, output_dir=str(output_dir))
+
+    state_manager.set_translation_field(translation_id, 'status', 'running')
+    emit_update(socketio, translation_id, {'status': 'running', 'log': 'Translation task started by worker.'},
+                state_manager)
+
+    runner = JobRunner(
+        job,
+        translation_id=translation_id,
+        checkpoint_manager=state_manager.get_checkpoint_manager(),
+        sinks=WebJobSinks(translation_id, state_manager, socketio),
+        is_resume=is_resume,
+        glossary_store=getattr(state_manager, 'get_glossary_store', None),
+        custom_instructions_dir=Path(os.getcwd()) / 'Custom_Instructions',
+        temp_dir=str(output_dir),
+    )
+    return await runner.run()
+
+
+async def _perform_tts_generation(translation_id, job, output_filepath, state_manager, socketio, log_callback):
+    """Generate audio for a finished web job, reporting over Socket.IO."""
+    from src.tts.tts_config import TTSConfig
+
+    def emit(payload):
+        if socketio is not None:
+            socketio.emit('tts_update', {'translation_id': translation_id, **payload}, namespace='/')
+
     try:
         log_callback("tts_phase_start", "🔊 Starting TTS audio generation...")
+        emit({'status': 'started', 'message': 'TTS generation started'})
+        tts_config = TTSConfig.from_dict(dict(job.tts or {}))
 
-        # Emit TTS started event
-        socketio.emit('tts_update', {
-            'translation_id': translation_id,
-            'status': 'started',
-            'message': 'TTS generation started'
-        }, namespace='/')
-
-        # Reconstruct TTSConfig from dict
-        tts_config_dict = config.get('tts_config', {})
-        tts_config = TTSConfig(
-            enabled=True,
-            provider=tts_config_dict.get('provider', 'edge-tts'),
-            voice=tts_config_dict.get('voice', ''),
-            rate=tts_config_dict.get('rate', '+0%'),
-            volume=tts_config_dict.get('volume', '+0%'),
-            pitch=tts_config_dict.get('pitch', '+0Hz'),
-            output_format=tts_config_dict.get('output_format', 'opus'),
-            bitrate=tts_config_dict.get('bitrate', '64k'),
-            sample_rate=tts_config_dict.get('sample_rate', 24000),
-            chunk_size=tts_config_dict.get('chunk_size', 5000),
-            pause_between_chunks=tts_config_dict.get('pause_between_chunks', 0.5)
-        )
-
-        target_language = config.get('target_language', '')
-
-        # Create TTS progress callback
         def tts_progress_callback(current, total, message):
             progress_pct = int((current / total) * 100) if total > 0 else 0
             log_callback("tts_chunk_progress", f"🔊 TTS: {message}")
-            socketio.emit('tts_update', {
-                'translation_id': translation_id,
-                'status': 'processing',
-                'progress': progress_pct,
-                'current_chunk': current,
-                'total_chunks': total,
-                'message': message
-            }, namespace='/')
+            emit({'status': 'processing', 'progress': progress_pct, 'current_chunk': current,
+                  'total_chunks': total, 'message': message})
 
-        # Generate TTS
         success, message, audio_path = await generate_tts_for_translation(
             translated_filepath=output_filepath,
-            target_language=target_language,
+            target_language=job.target_language or '',
             tts_config=tts_config,
             log_callback=log_callback,
-            progress_callback=tts_progress_callback
+            progress_callback=tts_progress_callback,
         )
-
         if success:
             log_callback("tts_complete", f"✅ TTS audio generated: {os.path.basename(audio_path)}")
-
-            # Store audio file path in state
             state_manager.set_translation_field(translation_id, 'audio_filepath', audio_path)
             state_manager.set_translation_field(translation_id, 'audio_filename', os.path.basename(audio_path))
-
-            # Emit success event
-            socketio.emit('tts_update', {
-                'translation_id': translation_id,
-                'status': 'completed',
-                'progress': 100,
-                'audio_filename': os.path.basename(audio_path),
-                'message': 'TTS generation completed successfully'
-            }, namespace='/')
-
-            # Trigger file list refresh
-            socketio.emit('file_list_changed', {
-                'reason': 'tts_completed',
-                'filename': os.path.basename(audio_path)
-            }, namespace='/')
-
+            emit({'status': 'completed', 'progress': 100, 'audio_filename': os.path.basename(audio_path),
+                  'message': 'TTS generation completed successfully'})
+            if socketio is not None:
+                socketio.emit('file_list_changed', {'reason': 'tts_completed',
+                                                    'filename': os.path.basename(audio_path)}, namespace='/')
         else:
             log_callback("tts_failed", f"❌ TTS generation failed: {message}")
-            socketio.emit('tts_update', {
-                'translation_id': translation_id,
-                'status': 'failed',
-                'error': message,
-                'message': f'TTS generation failed: {message}'
-            }, namespace='/')
-
+            emit({'status': 'failed', 'error': message, 'message': f'TTS generation failed: {message}'})
     except Exception as e:
         error_msg = f"TTS generation error: {str(e)}"
         log_callback("tts_error", f"❌ {error_msg}")
-        socketio.emit('tts_update', {
-            'translation_id': translation_id,
-            'status': 'failed',
-            'error': error_msg,
-            'message': error_msg
-        }, namespace='/')
+        emit({'status': 'failed', 'error': error_msg, 'message': error_msg})
 
 
-def start_translation_job(translation_id, config, state_manager, output_dir, socketio):
-    """
-    Start a translation job in a separate thread
-
-    Args:
-        translation_id (str): Translation job ID
-        config (dict): Translation configuration
-        state_manager: State manager instance
-        output_dir (str): Output directory path
-        socketio: SocketIO instance
-    """
+def start_translation_job(translation_id, job, state_manager, output_dir, socketio, is_resume=False):
+    """Start a web job in its own daemon thread."""
     thread = threading.Thread(
         target=run_translation_async_wrapper,
-        args=(translation_id, config, state_manager, output_dir, socketio)
+        args=(translation_id, job, state_manager, output_dir, socketio),
+        kwargs={'is_resume': is_resume},
     )
     thread.daemon = True
     thread.start()

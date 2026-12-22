@@ -6,8 +6,9 @@ import re
 import secrets
 import mimetypes
 import logging
+import zipfile
 from pathlib import Path
-from typing import Set, Optional, Dict, Any
+from typing import Set, Optional, Iterable, Union
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,146 @@ logger = logging.getLogger(__name__)
 class SecurityError(Exception):
     """Custom exception for security-related errors"""
     pass
+
+
+# === Archive path containment ===================================================
+#
+# Archive entry names and EPUB manifest hrefs are attacker-controlled: a crafted
+# entry such as '../../evil.txt' would otherwise let an extraction escape its
+# destination directory (zip slip).
+
+_DRIVE_PREFIX_RE = re.compile(r'^[A-Za-z]:')
+
+
+def is_safe_archive_member(entry_name: str) -> bool:
+    """
+    Return True if an archive entry name is safe to join to a destination.
+
+    Pure and OS-independent: no filesystem access. A trailing '/' (directory
+    entry) and a leading './' are allowed; '..' is only rejected when it is a
+    whole path component.
+    """
+    if not entry_name or not entry_name.strip():
+        return False
+
+    # Control characters (including NUL) never belong in a legitimate entry name
+    if any(ord(char) < 0x20 for char in entry_name):
+        return False
+
+    # The ZIP spec mandates '/' as the separator, so an entry containing '\' is
+    # either malicious or already broken: treating it as a separator is the safe
+    # reading on Windows.
+    normalized = entry_name.replace('\\', '/')
+
+    # POSIX absolute path or UNC path
+    if normalized.startswith('/'):
+        return False
+
+    # Windows drive-relative or drive-absolute path
+    if _DRIVE_PREFIX_RE.match(normalized):
+        return False
+
+    if any(component == '..' for component in normalized.split('/')):
+        return False
+
+    return True
+
+
+def find_unsafe_archive_member(entry_names: Iterable[str]) -> Optional[str]:
+    """Return the first unsafe entry name, or None if every name is safe."""
+    for entry_name in entry_names:
+        if not is_safe_archive_member(entry_name):
+            return entry_name
+    return None
+
+
+def is_within_directory(path: Union[str, Path], directory: Union[str, Path]) -> bool:
+    """
+    Return True only if `path` resolves to a location inside `directory`.
+
+    The single containment check of the code base (PathValidator delegates
+    here, since src/utils must not import from src/api). Both sides are
+    resolved (symlinks followed, '..' normalized) and compared with
+    Path.relative_to, never str.startswith, which would treat
+    '/uploads-evil' as inside '/uploads'.
+
+    On Windows, a network path (\\\\server\\share) outside the directory's own
+    share is refused before being resolved: resolving it would make Windows
+    contact, and authenticate to, a server named by the caller.
+    """
+    try:
+        drive = Path(path).drive
+        if drive.startswith('\\\\') and drive.lower() not in {
+                Path(directory).drive.lower(), Path(directory).resolve().drive.lower()}:
+            return False
+        dir_resolved = Path(directory).resolve()
+        path_resolved = Path(path).resolve()
+    except (OSError, ValueError):
+        return False
+    try:
+        path_resolved.relative_to(dir_resolved)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_within(base: Union[str, Path], target: Union[str, Path]) -> bool:
+    """Argument-order alias of is_within_directory (target inside base)."""
+    return is_within_directory(target, base)
+
+
+def safe_extract_zip(zip_ref: zipfile.ZipFile, destination: Union[str, Path]) -> None:
+    """
+    Extract a ZIP archive into `destination`, refusing any escaping entry.
+
+    Every entry is validated before a single byte is written, so a rejected
+    archive leaves the destination untouched.
+
+    Raises:
+        SecurityError: if any entry name would escape `destination`.
+    """
+    entry_names = zip_ref.namelist()
+
+    bad = find_unsafe_archive_member(entry_names)
+    if bad is not None:
+        raise SecurityError(f"Unsafe archive entry path: {bad!r}")
+
+    # Belt and braces: also verify the resolved join stays inside the destination
+    for entry_name in entry_names:
+        if not _is_within(destination, Path(destination) / entry_name):
+            raise SecurityError(f"Unsafe archive entry path: {entry_name!r}")
+
+    zip_ref.extractall(destination)
+
+
+def resolve_within(base: Union[str, Path], relative: str) -> Path:
+    """
+    Resolve `relative` against `base`, refusing anything that escapes `base`.
+
+    Raises:
+        SecurityError: if `relative` is an unsafe archive member or resolves
+            outside `base`.
+    """
+    if not is_safe_archive_member(relative):
+        raise SecurityError(f"Unsafe relative path: {relative!r}")
+
+    resolved = (Path(base) / relative).resolve()
+    if not _is_within(base, resolved):
+        raise SecurityError(f"Unsafe relative path: {relative!r}")
+
+    return resolved
+
+
+# Job ids become directory names under data/uploads. Every id the server mints
+# (new_job_id: 'trans_<ms>_<hex>') and every legacy one fits this pattern, which
+# by construction excludes path separators ('/' and '\'), dots (so '.' and
+# '..'), drive letters ('C:') and absolute paths.
+_JOB_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,128}')
+
+
+def is_valid_job_id(job_id) -> bool:
+    """Return True if `job_id` is a plain job identifier, safe as a path segment."""
+    return isinstance(job_id, str) and _JOB_ID_RE.fullmatch(job_id) is not None
 
 
 @dataclass
@@ -38,7 +179,7 @@ class SecureFileHandler:
     # The system will detect the actual content type for unknown extensions
     ALLOWED_EXTENSIONS: Set[str] = {
         # Primary supported formats (with dedicated processors)
-        '.txt', '.epub', '.srt', '.docx',
+        '.txt', '.epub', '.srt', '.pgn', '.docx', '.pdf', '.fb2',
         # Common text file extensions (will be processed as plain text)
         '.text', '.log', '.md', '.markdown', '.rst', '.asc',
         # Configuration/data files (text-based, can be translated)
@@ -69,6 +210,7 @@ class SecureFileHandler:
         'application/x-subrip',  # SRT files
         'text/srt',  # Alternative MIME type for SRT
         'application/vnd.openxmlformats-officedocument.wordprocessingml.document',  # DOCX files
+        'application/pdf',  # PDF files
         # Additional text MIME types
         'text/markdown',
         'text/x-markdown',
@@ -243,13 +385,10 @@ class SecureFileHandler:
         file_path = self.upload_dir / filename
         
         # Resolve path and ensure it's within upload directory
-        resolved_path = file_path.resolve()
-        upload_dir_resolved = self.upload_dir.resolve()
-        
-        if not resolved_path.is_relative_to(upload_dir_resolved):
+        if not is_within_directory(file_path, self.upload_dir):
             raise SecurityError("Path traversal attempt detected")
-        
-        return resolved_path
+
+        return file_path.resolve()
     
     def _validate_file_content(self, file_path: Path, original_filename: str) -> FileValidationResult:
         """Validate file content based on type"""
@@ -285,7 +424,10 @@ class SecureFileHandler:
                 '.yml': self._validate_text_file,
                 '.epub': self._validate_epub_file,
                 '.srt': self._validate_srt_file,
+                '.pgn': self._validate_text_file,
                 '.docx': self._validate_docx_file,
+                '.pdf': self._validate_pdf_file,
+                '.fb2': self._validate_fb2_file,
             }
 
             # Check if we have a dedicated validator for this extension
@@ -304,6 +446,8 @@ class SecureFileHandler:
                 return self._validate_epub_file(file_path)
             elif detected_type == 'docx':
                 return self._validate_docx_file(file_path)
+            elif detected_type == 'pdf':
+                return self._validate_pdf_file(file_path)
             elif detected_type == 'srt':
                 return self._validate_srt_file(file_path)
             elif detected_type == 'txt':
@@ -394,7 +538,15 @@ class SecureFileHandler:
             # Basic EPUB structure validation
             with zipfile.ZipFile(file_path, 'r') as epub_zip:
                 file_list = epub_zip.namelist()
-                
+
+                # Reject archives whose entries would escape the extraction dir
+                bad = find_unsafe_archive_member(file_list)
+                if bad is not None:
+                    return FileValidationResult(
+                        is_valid=False,
+                        error_message=f"EPUB contains an unsafe entry path: {bad}"
+                    )
+
                 # Check for required EPUB files
                 if 'mimetype' not in file_list:
                     warnings.append("Missing mimetype file")
@@ -517,6 +669,14 @@ class SecureFileHandler:
             with zipfile.ZipFile(file_path, 'r') as docx_zip:
                 file_list = docx_zip.namelist()
 
+                # Reject archives whose entries would escape the extraction dir
+                bad = find_unsafe_archive_member(file_list)
+                if bad is not None:
+                    return FileValidationResult(
+                        is_valid=False,
+                        error_message=f"DOCX contains an unsafe entry path: {bad}"
+                    )
+
                 # Check for required DOCX files
                 has_content_types = '[Content_Types].xml' in file_list
                 has_rels = any(f.startswith('_rels/') for f in file_list)
@@ -556,6 +716,110 @@ class SecureFileHandler:
                 is_valid=False,
                 error_message=f"DOCX validation failed: {str(e)}"
             )
+
+    def _validate_fb2_file(self, file_path: Path) -> FileValidationResult:
+        """Validate an FB2 file: well-formed XML whose root is <FictionBook>.
+
+        Parsed with entity expansion and network access disabled (the same
+        parser the translator uses).
+        """
+        try:
+            from src.core.fb2.document import Fb2Error, parse_fb2
+            with open(file_path, 'rb') as f:
+                data = f.read()
+            parse_fb2(data)
+            return FileValidationResult(is_valid=True, file_path=file_path)
+        except Fb2Error as e:
+            return FileValidationResult(is_valid=False,
+                                        error_message=f"FB2 validation failed: {e}")
+        except Exception as e:
+            return FileValidationResult(is_valid=False,
+                                        error_message=f"FB2 validation failed: {str(e)}")
+
+    def _validate_pdf_file(self, file_path: Path) -> FileValidationResult:
+        """
+        Validate PDF file structure.
+
+        The file is untrusted and parsed by a native library (PyMuPDF), so every
+        PyMuPDF call is contained here: no exception escapes, and the document
+        is always closed before returning (the caller renames or deletes the
+        file afterwards, which fails on Windows while a handle is still open).
+        """
+        warnings = []
+        doc = None
+
+        try:
+            # Check the PDF header (the spec tolerates junk bytes before it)
+            with open(file_path, 'rb') as f:
+                header = f.read(1024)
+            if b'%PDF-' not in header:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message="File is not a valid PDF (missing %PDF header)"
+                )
+
+            try:
+                import pymupdf
+            except ImportError:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message="PDF support is not installed (missing pymupdf)"
+                )
+
+            # Force the PDF parser: the file on disk carries a temporary suffix,
+            # and no other MuPDF document handler must ever see it.
+            try:
+                doc = pymupdf.open(str(file_path), filetype="pdf")
+            except Exception as e:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message=f"PDF validation failed: {str(e)}"
+                )
+
+            if doc.needs_pass:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message="Password-protected PDFs are not supported. Remove the password and try again."
+                )
+
+            page_count = doc.page_count
+            if page_count == 0:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message="The PDF has no pages."
+                )
+            if page_count > 5000:
+                return FileValidationResult(
+                    is_valid=False,
+                    error_message="PDF has too many pages (max 5000)."
+                )
+
+            # Probe the text layer on the first pages: a scanned document is
+            # accepted, but the user is warned that translation will fail.
+            pages_probed = min(10, page_count)
+            text_chars = sum(
+                len(doc[page_index].get_text().strip())
+                for page_index in range(pages_probed)
+            )
+            if text_chars < 20 * pages_probed:
+                warnings.append(
+                    "This PDF seems to contain no text layer (scanned document?). "
+                    "Translation will fail: OCR is not supported."
+                )
+
+            return FileValidationResult(is_valid=True, warnings=warnings)
+
+        except Exception as e:
+            return FileValidationResult(
+                is_valid=False,
+                error_message=f"PDF validation failed: {str(e)}"
+            )
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception as e:
+                    logger.warning(f"Failed to close PDF during validation: {str(e)}")
 
     def _cleanup_temp_file(self, temp_path: Path) -> None:
         """

@@ -3,8 +3,8 @@ SRT Adapter for the generic translation system.
 Handles SRT subtitle file format with local index renumbering.
 """
 
+import re
 from typing import List, Dict, Any, Optional
-from pathlib import Path
 
 from .format_adapter import FormatAdapter
 from .translation_unit import TranslationUnit
@@ -19,8 +19,12 @@ class SrtAdapter(FormatAdapter):
         self.blocks: List[List[Dict]] = []
         self.translations: Dict[int, str] = {}  # global_index -> translated_text
         self.processor = None
-        self._units_cache: Optional[List[TranslationUnit]] = None
-        self._subtitle_index: Dict[int, int] = {}  # id(subtitle) -> index
+        # global index of each subtitle, keyed by object identity, so block ->
+        # global lookups are O(1) instead of list.index() (O(n) per subtitle).
+        self._global_of: Dict[int, int] = {}
+        # Built-once cache of translation units; save_unit_translation reuses it
+        # instead of rebuilding every block on each save.
+        self._units: Optional[List[TranslationUnit]] = None
 
     async def prepare_for_translation(self) -> bool:
         """Parse SRT file and group subtitles into blocks."""
@@ -38,26 +42,34 @@ class SrtAdapter(FormatAdapter):
             if not self.subtitles:
                 return False
 
-            # Build O(1) index mapping for subtitle lookup
-            self._subtitle_index = {id(s): i for i, s in enumerate(self.subtitles)}
-            self._units_cache = None
-
-            # Group subtitles into blocks for translation
-            lines_per_block = self.config.get('lines_per_block', 5)
+            # Group subtitles into blocks for translation. Default falls
+            # back to SRT_LINES_PER_BLOCK so the env-configured value
+            # (shared with refine) is respected when no per-job override
+            # is passed in.
+            from src.config import SRT_LINES_PER_BLOCK
+            # Fixed-count grouping (no char cap), matches refine semantics.
+            lines_per_block = self.config.get('lines_per_block') or SRT_LINES_PER_BLOCK
             self.blocks = self.processor.group_subtitles_for_translation(
                 self.subtitles,
-                lines_per_block=lines_per_block
+                lines_per_block=lines_per_block,
+                max_chars_per_block=10 ** 12,
             )
+
+            # Identity-keyed global index map (blocks hold references to the
+            # same subtitle dicts), and invalidate any cached units.
+            self._global_of = {id(s): i for i, s in enumerate(self.subtitles)}
+            self._units = None
 
             return True
 
-        except Exception:
-            return False
+        except Exception as e:
+            # Surface the cause instead of a bare "failed to prepare".
+            raise RuntimeError(f"Could not read or parse the SRT file: {e}") from e
 
     def get_translation_units(self) -> List[TranslationUnit]:
-        """Create translation units from subtitle blocks. Results are cached."""
-        if self._units_cache is not None:
-            return self._units_cache
+        """Create translation units from subtitle blocks (cached after first build)."""
+        if self._units is not None:
+            return self._units
 
         units = []
 
@@ -67,10 +79,8 @@ class SrtAdapter(FormatAdapter):
             local_to_global = {}
 
             for local_idx, subtitle in enumerate(block):
-                # Find global index of this subtitle using O(1) lookup
-                global_idx = self._subtitle_index.get(id(subtitle))
-                if global_idx is None:
-                    global_idx = self.subtitles.index(subtitle)
+                # Global index of this subtitle (O(1) identity lookup)
+                global_idx = self._global_of[id(subtitle)]
                 local_to_global[local_idx] = global_idx
                 block_text_lines.append(f"[{local_idx}]{subtitle['text']}")
 
@@ -88,14 +98,6 @@ class SrtAdapter(FormatAdapter):
                 next_block = self.blocks[block_idx + 1]
                 context_after = next_block[0]['text']
 
-            # Build block_subtitles using O(1) lookup
-            block_subtitle_indices = []
-            for s in block:
-                idx = self._subtitle_index.get(id(s))
-                if idx is None:
-                    idx = self.subtitles.index(s)
-                block_subtitle_indices.append(idx)
-
             unit = TranslationUnit(
                 unit_id=f"block_{block_idx}",
                 content=block_text,
@@ -104,13 +106,48 @@ class SrtAdapter(FormatAdapter):
                 metadata={
                     'block_index': block_idx,
                     'local_to_global': local_to_global,
-                    'block_subtitles': block_subtitle_indices
+                    'block_subtitles': [self._global_of[id(s)] for s in block]
                 }
             )
             units.append(unit)
 
-        self._units_cache = units
+        self._units = units
         return units
+
+    def validate_unit_translation(self, unit_id: str, translated_content: str) -> Optional[str]:
+        """Check that every expected [N] index marker is present.
+
+        Only markers of subtitles with non-empty source text are required:
+        the LLM legitimately drops markers of empty cues. Returns a feedback
+        message listing the missing markers, or None when complete.
+        """
+        try:
+            block_idx = int(unit_id.split('_')[1])
+            unit = self.get_translation_units()[block_idx]
+        except (IndexError, ValueError):
+            return None
+
+        local_to_global = unit.metadata['local_to_global']
+        expected = {
+            local_idx for local_idx, global_idx in local_to_global.items()
+            if self.subtitles[global_idx].get('text', '').strip()
+        }
+        found = {int(m.group(1)) for m in re.finditer(r'\[(\d+)\]', translated_content)}
+        missing = sorted(expected - found)
+        if missing:
+            markers = ', '.join(f'[{n}]' for n in missing)
+            return f"missing subtitle index markers: {markers}"
+        return None
+
+    def get_validation_retry_instructions(self, feedback: str) -> str:
+        """Reinforce the [N] marker contract on retry."""
+        return (
+            f"CRITICAL: Your previous response was structurally "
+            f"incomplete ({feedback}). You MUST reproduce every "
+            f"[N] index marker from the input exactly once, in "
+            f"order, each followed by its translation. Do NOT "
+            f"merge, drop or renumber markers."
+        )
 
     async def save_unit_translation(self, unit_id: str, translated_content: str) -> bool:
         """Extract translations from block and store by global index."""
@@ -133,12 +170,11 @@ class SrtAdapter(FormatAdapter):
 
             # Store translations by global index
             self.translations.update(block_translations)
-            # Invalidate cache since state has changed
-            self._units_cache = None
 
             return True
 
-        except Exception:
+        except Exception as e:
+            self.last_error = f"{type(e).__name__}: {e}"
             return False
 
     async def reconstruct_output(self, bilingual: bool = False) -> bytes:
@@ -167,10 +203,10 @@ class SrtAdapter(FormatAdapter):
 
             return srt_content.encode('utf-8')
 
-        except Exception:
-            # Fallback: return original file
-            with open(self.input_file_path, 'rb') as f:
-                return f.read()
+        except Exception as e:
+            # Never hand back the untranslated source as if it were the
+            # output: the caller fails the job and logs this.
+            raise RuntimeError(f"Could not rebuild the translated SRT: {e}") from e
 
     def _reconstruct_bilingual_srt(self) -> str:
         """
@@ -230,8 +266,10 @@ class SrtAdapter(FormatAdapter):
 
             return checkpoint_data.get('resume_from_index', 0)
 
-        except Exception:
-            return 0
+        except Exception as e:
+            # A half-restored checkpoint would write source text for units the
+            # job counts as translated: fail visibly instead.
+            raise RuntimeError(f"Could not restore the SRT checkpoint: {e}") from e
 
     async def cleanup(self):
         """No cleanup needed for SRT files."""

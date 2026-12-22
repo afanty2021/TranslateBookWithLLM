@@ -1,24 +1,24 @@
 """
 MLX provider implementation for Apple Silicon.
 
-This module provides MLXProvider for interacting with MLX server (omlox)
+This module provides MLXProvider for interacting with MLX server (mlx-server)
 which supports OpenAI-compatible API with special chat templates for models
 like TranslateGemma.
+
+Fork-only provider (not in upstream TranslateBookWithLLM), ported to the
+upstream ``LLMProvider`` base: ``_send`` performs one attempt and the shared
+request loop owns retries, 429 handling and context-overflow classification.
 """
 
 from typing import Optional, Callable
-import asyncio
 import httpx
 
-from ..base import LLMProvider, LLMResponse
-from ..exceptions import ContextOverflowError, RateLimitError
+from ..base import LLMProvider, LLMRequest, LLMResponse
+from ..exceptions import ProviderError
+from ..policy import RetryPolicy
 from ..utils.language import language_to_code
 
-from src.config import (
-    REQUEST_TIMEOUT,
-    OLLAMA_NUM_CTX,
-    MAX_TRANSLATION_ATTEMPTS
-)
+from src.config import OLLAMA_NUM_CTX
 
 
 class MLXProvider(LLMProvider):
@@ -33,13 +33,24 @@ class MLXProvider(LLMProvider):
     - text: the text to translate (if type is "text")
     """
 
+    DISPLAY_NAME = "MLX"
+    ENDPOINT_FROM_REQUEST = True
+    #: MLX-server error phrases that also mean "prompt too large".
+    OVERFLOW_KEYWORDS = ("context_length", "maximum context", "token limit",
+                         "too many tokens", "max_tokens", "context", "truncate")
+    #: Local inference may be slow; never wait less than this per request.
+    MIN_REQUEST_TIMEOUT = 600.0
+
     def __init__(self, api_endpoint: str, model: str, api_key: Optional[str] = None,
-                 context_window: int = OLLAMA_NUM_CTX, log_callback: Optional[Callable] = None):
-        super().__init__(model)
+                 context_window: int = OLLAMA_NUM_CTX,
+                 log_callback: Optional[Callable] = None,
+                 retry_policy: Optional[RetryPolicy] = None,
+                 temperature: Optional[float] = None):
+        super().__init__(model, api_keys=api_key, provider_name="mlx",
+                         retry_policy=retry_policy, temperature=temperature,
+                         log_callback=log_callback)
         self.api_endpoint = self._normalize_endpoint(api_endpoint)
-        self.api_key = api_key
         self.context_window = context_window
-        self.log_callback = log_callback
         self._is_translategemma = "translategemma" in model.lower()
         self._is_qwen_thinking = any(k in model.lower() for k in ["qwen3", "qwen3.6", "qwq"])
         # MLX provider 使用自己的客户端，避免连接重用问题
@@ -50,7 +61,7 @@ class MLXProvider(LLMProvider):
         if self._mlx_client is None:
             self._mlx_client = httpx.AsyncClient(
                 limits=httpx.Limits(max_keepalive_connections=2, max_connections=5),
-                timeout=httpx.Timeout(600.0, connect=60.0)
+                timeout=httpx.Timeout(self.MIN_REQUEST_TIMEOUT, connect=60.0)
             )
         return self._mlx_client
 
@@ -204,267 +215,162 @@ class MLXProvider(LLMProvider):
         return ""
 
     def _clean_model_artifacts(self, text: str) -> str:
-        """清理模型生成的多余标签和产物"""
+        """清理模型生成的多余标签和产物。
+
+        核心策略：找到翻译标记后的内容，只保留含中日韩文字的行，
+        丢弃所有纯英文的思考/验证行。
+        """
         if not text:
             return text
 
         import re
-        # 移除重复的 <end_of_turn> 标签
-        text = re.sub(r'(<end_of_turn>)+', '', text)
-        # 移除单个 <end_of_turn> 标签
+
+        # Step 1: 移除已知标签
         text = re.sub(r'<end_of_turn>', '', text)
-        # 移除其他常见模型产物
         text = re.sub(r'<eos>', '', text)
         text = re.sub(r'<\|im_end\|>', '', text)
-        # 清理 Qwen thinking 输出 (Thinking Process:\n...\n)
-        text = re.sub(r'^Thinking Process:.*?(?=\n[^\s*]|\Z)', '', text, flags=re.DOTALL)
-        # ========== 清理思考过程标记 ==========
-        # 统一正则：匹配标记行 + 后续思考内容（直到双换行、<tag> 或文本末尾）
-        thinking_marker = (
-            r"(?:Here[''\u2019]?s a thinking process:"
-            r"|Here is a thinking process:"
-            r"|Thinking process:"
-            r"|这是一个思考过程:"
-            r"|以下是思考过程:"
-            r"|思考过程:)"
-        )
-        # 标记行 + 后续直到双换行或 <tag> 或文本末尾的所有内容
-        text = re.sub(
-            r'\n*' + thinking_marker + r'[^\n]*(?:\n(?!\n|<)[^\n]*)*',
-            '',
-            text,
-            flags=re.IGNORECASE
-        )
-        # 清理 <think ... </think 格式（Qwen 非标准闭合）
         text = re.sub(r'<think\b[^>]*.*?</think\s*>?', '', text, flags=re.DOTALL)
-        # 清理 <thinking>...</thinking> 标签
         text = re.sub(r'<thinking>.*?</thinking>', '', text, flags=re.DOTALL)
+        text = re.sub(r'</?TRANSLATION>', '', text, flags=re.IGNORECASE)
 
-        # 清理数字列表格式的思考过程
-        # 匹配从 "1. **" 或 "2. **" 等开始，包括所有后续缩进的内容，直到 HTML 标签或文本末尾
-        text = re.sub(
-            r'(?:^|>)\s*\d+\.\s+\*\*[^*]*?\*\*.*?(?=\n\s*<|\n\s*\d+\.\s*\*\*|\Z)',
-            lambda m: '>' if m.group(0).strip().startswith('>') else '',
-            text,
-            flags=re.DOTALL | re.MULTILINE
+        # Step 2: 找到翻译内容的起始位置
+        cut_pos = 0
+        for marker in [
+            r'\n\s*Translation\s*:',
+            r'\n\s*翻译\s*[:：]',
+            r'<TRANSLATION>',
+            r'<翻译>',
+        ]:
+            m = re.search(marker, text, re.IGNORECASE)
+            if m:
+                cut_pos = m.end()
+                break
+
+        if cut_pos > 0:
+            text = text[cut_pos:]
+
+        # Step 3: 按行过滤 — 只保留含 CJK 字符的行，丢弃纯英文思考/验证行
+        def _has_cjk(line: str) -> bool:
+            for ch in line:
+                cp = ord(ch)
+                if (0x4E00 <= cp <= 0x9FFF or
+                    0x3400 <= cp <= 0x4DBF or
+                    0x3040 <= cp <= 0x309F or
+                    0x30A0 <= cp <= 0x30FF or
+                    0xAC00 <= cp <= 0xD7AF or
+                    0xFF00 <= cp <= 0xFFEF):
+                    return True
+            return False
+
+        # 验证模式：以这些开头的行即使是中英混合也要丢弃
+        verification_prefixes = (
+            '- line', '- Line', '- check', '- Check',
+            'check:', 'Check:', 'verify:', 'Verify:',
+            'note:', 'Note:', 'let me', 'Let me',
+            "let's", "Let's", 'all translat',
         )
 
-        # 清理残留的思考格式行 (以 "- **" 或 "*   " 开头的内容)
-        text = re.sub(
-            r'(?:^|>)\s*[\-\*]\s+\*\*[^*]*?\*\*.*?(?=<|\n|\Z)',
-            lambda m: '>' if m.group(0).startswith('>') else '',
-            text,
-            flags=re.DOTALL | re.MULTILINE
-        )
-
-        return text.strip()
-
-    def _detect_repetition(self, text: str) -> tuple[bool, str]:
-        """
-        检测 LLM 重复循环并截断。
-
-        调整后的阈值：只检测真正异常的重复循环，避免误判正常翻译。
-
-        Returns:
-            (has_repetition, truncated_text)
-        """
-        if not text or len(text) < 100:
-            return False, text
-
-        # 用滑动窗口检测重复短语
-        # 调整：更大的窗口（30-80字符），需要重复 5+ 次，且间距很小
-        window_sizes = [30, 40, 50, 60, 80]
-        for w in window_sizes:
-            if len(text) < w * 5:
+        lines = text.split('\n')
+        kept = []
+        for line in lines:
+            stripped = line.strip()
+            if not stripped:
                 continue
-            seen = {}
-            for i in range(len(text) - w):
-                substr = text[i:i + w]
-                if substr in seen:
-                    seen[substr].append(i)
-                else:
-                    seen[substr] = [i]
+            # 跳过验证/检查行
+            if any(stripped.lower().startswith(vp.lower()) for vp in verification_prefixes):
+                continue
+            # 跳过纯数字列表思考行 (如 "1. **Analyze**")
+            if re.match(r'\d+\.\s+\*\*', stripped):
+                continue
+            # 跳过 bullet 思考行 (如 "- **Analyze**", "- 股票 (gǔ piào) = stock")
+            if re.match(r'[-*]\s+', stripped):
+                # bullet 行即使含中文也跳过（验证/注释性质）
+                continue
+            # 保留含 CJK 字符的行
+            if _has_cjk(stripped):
+                kept.append(line)
+        return '\n'.join(kept).strip()
 
-            for substr, positions in seen.items():
-                if len(positions) >= 5:
-                    # 检查重复之间的间距是否很小（真正的循环）
-                    gaps = [positions[i+1] - positions[i] for i in range(len(positions)-1)]
-                    avg_gap = sum(gaps) / len(gaps) if gaps else 0
-                    # 只有当间距很小时（< 200字符）才是真正的循环
-                    if avg_gap < 200:
-                        # 找到重复：在第 2 次出现处截断
-                        cut_pos = positions[1]
-                        truncated = text[:cut_pos].strip()
-                        return True, truncated
-
-        return False, text
-
-    async def generate(self, prompt: str, timeout: int = REQUEST_TIMEOUT,
-                      system_prompt: Optional[str] = None) -> Optional[LLMResponse]:
-        """
-        Generate text using MLX server.
-
-        Args:
-            prompt: The user prompt (content to translate)
-            timeout: Request timeout in seconds
-            system_prompt: Optional system prompt (ignored for TranslateGemma)
-
-        Returns:
-            LLMResponse with content and token usage info, or None if failed
-        """
+    async def _send(self, request: LLMRequest) -> LLMResponse:
+        """Perform one request against the local MLX server."""
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        api_key = request.api_key or self.api_key
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         # Build messages with appropriate format
-        messages = self._build_messages(prompt, system_prompt)
+        messages = self._build_messages(request.prompt, request.system_prompt)
 
         # Qwen thinking models with prefill need more tokens for translation output
         # 增加 max_tokens 以确保有足够空间输出翻译结果（thinking可能占用1000+ tokens）
         max_tokens = 4096 if self._is_qwen_thinking else 1024
 
+        temperature = self.temperature if self.temperature is not None \
+            else (0.7 if self._is_qwen_thinking else 0.0)
+
         payload = {
-            "model": self.model,
+            "model": request.model or self.model,
             "messages": messages,
             "stream": False,
             "max_tokens": max_tokens,
             "repetition_penalty": 1.1 if self._is_qwen_thinking else 1.0,
             "frequency_penalty": 0.3 if self._is_qwen_thinking else 0.0,
-            "temperature": 0.7 if self._is_qwen_thinking else 0.0,
+            "temperature": temperature,
         }
 
         client = await self._get_mlx_client()
+        # 本地推理可能很慢：保持旧的 600s 下限
+        timeout = max(request.timeout or 0.0, self.MIN_REQUEST_TIMEOUT)
+        response = await client.post(
+            self.api_endpoint,
+            json=payload,
+            headers=headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()  # the shared loop classifies HTTP failures
 
-        for attempt in range(MAX_TRANSLATION_ATTEMPTS):
-            try:
-                response = await client.post(
-                    self.api_endpoint,
-                    json=payload,
-                    headers=headers
+        response_json = response.json()
+        message = response_json.get("choices", [{}])[0].get("message", {})
+
+        # 方案 D：检查 reasoning_content 字段（零误判）
+        reasoning_content = message.get("reasoning_content")
+        response_text = message.get("content", "")
+
+        # 如果有 reasoning_content，记录到日志
+        if reasoning_content:
+            self._log("mlx_thinking_detected",
+                      f"🧠 Thinking content detected ({len(reasoning_content)} chars)")
+
+        # Clean up model-generated artifacts
+        response_text = self._clean_model_artifacts(response_text)
+
+        # Detect Qwen thinking mode leakage — prefill failed, retry
+        if self._is_qwen_thinking and response_text.startswith("Thinking Process:"):
+            max_attempts = self.effective_retry_policy().max_attempts
+            if request.attempt + 1 < max_attempts:
+                self._log("mlx_thinking_leak",
+                          f"⚠️ Thinking leaked (attempt {request.attempt + 1}/{max_attempts}), retrying...")
+                raise ProviderError(
+                    "the model returned its thinking process instead of a translation",
+                    retryable=True,
+                    safe_message="the model returned its thinking process instead of a translation",
                 )
-                response.raise_for_status()
+            # Last attempt: try to extract any translation after thinking
+            response_text = self._strip_thinking(response_text)
 
-                response_json = response.json()
-                message = response_json.get("choices", [{}])[0].get("message", {})
+        # Extract token usage if available
+        usage = response_json.get("usage", {})
+        prompt_tokens = usage.get("prompt_tokens", 0)
+        completion_tokens = usage.get("completion_tokens", 0)
 
-                # 方案 D：检查 reasoning_content 字段（零误判）
-                reasoning_content = message.get("reasoning_content")
-                response_text = message.get("content", "")
-
-                # 如果有 reasoning_content，记录到 thinking 缓存
-                if reasoning_content and self.log_callback:
-                    self.log_callback("mlx_thinking_detected",
-                        f"🧠 Thinking content detected ({len(reasoning_content)} chars)")
-                    # 可以在这里缓存 reasoning_content 用于调试
-
-                # Clean up model-generated artifacts
-                response_text = self._clean_model_artifacts(response_text)
-
-                # Detect Qwen thinking mode leakage — prefill failed, retry
-                if self._is_qwen_thinking and response_text.startswith("Thinking Process:"):
-                    if self.log_callback:
-                        self.log_callback("mlx_thinking_leak",
-                            f"⚠️ Thinking leaked (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}), retrying...")
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(1)
-                        continue
-                    # Last attempt: try to extract any translation after thinking
-                    response_text = self._strip_thinking(response_text)
-
-                # Detect repetition loops — truncate and retry
-                has_rep, fixed_text = self._detect_repetition(response_text)
-                if has_rep:
-                    if self.log_callback:
-                        self.log_callback("mlx_repetition",
-                            f"⚠️ Repetition loop detected (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}), retrying...")
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(1)
-                        continue
-                    # Last attempt: use truncated text
-                    response_text = fixed_text
-
-                # Extract token usage if available
-                usage = response_json.get("usage", {})
-                prompt_tokens = usage.get("prompt_tokens", 0)
-                completion_tokens = usage.get("completion_tokens", 0)
-
-                return LLMResponse(
-                    content=response_text,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    context_used=prompt_tokens + completion_tokens,
-                    context_limit=self.context_window,
-                    was_truncated=False
-                )
-
-            except httpx.HTTPStatusError as e:
-                if hasattr(e, 'response') and e.response.status_code == 429:
-                    retry_after_header = e.response.headers.get("Retry-After")
-                    wait_time = int(retry_after_header) if retry_after_header else min(2 ** (attempt + 2), 60)
-                    if self.log_callback:
-                        self.log_callback("llm_rate_limit",
-                            f"⚠️ Rate limited (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}), waiting {wait_time}s...")
-                    else:
-                        print(f"⚠️ Rate limited (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}), waiting {wait_time}s...")
-                    if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                        await asyncio.sleep(wait_time)
-                        continue
-                    raise RateLimitError(
-                        f"Rate limit exceeded after {MAX_TRANSLATION_ATTEMPTS} attempts",
-                        retry_after=wait_time,
-                        provider="mlx"
-                    )
-
-                # Get error details
-                error_message = str(e)
-                if hasattr(e, 'response') and hasattr(e.response, 'text'):
-                    try:
-                        error_json = e.response.json()
-                        if "error" in error_json:
-                            if isinstance(error_json["error"], dict):
-                                error_message = error_json["error"].get("message", str(e))
-                            else:
-                                error_message = str(error_json.get("error", e))
-                    except Exception as e:
-                        import logging
-                        logging.getLogger(__name__).debug(f"Suppressed error: {e}")
-
-                # Detect context overflow
-                context_keywords = ["context_length", "maximum context", "token limit",
-                                    "too many tokens", "max_tokens", "context", "truncate"]
-                if any(keyword in error_message.lower() for keyword in context_keywords):
-                    if self.log_callback:
-                        self.log_callback("llm_context_overflow",
-                            f"❌ Context size exceeded! Error: {error_message}")
-                    raise ContextOverflowError(error_message)
-
-                # Other errors
-                if self.log_callback:
-                    self.log_callback("llm_http_error",
-                        f"⚠️ HTTP error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {error_message}")
-                else:
-                    print(f"⚠️ HTTP error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {error_message}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-
-                return None
-
-            except Exception as e:
-                if self.log_callback:
-                    self.log_callback("llm_error",
-                        f"⚠️ Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {type(e).__name__}: {e}")
-                else:
-                    print(f"⚠️ Error (attempt {attempt + 1}/{MAX_TRANSLATION_ATTEMPTS}): {type(e).__name__}: {e}")
-
-                if attempt < MAX_TRANSLATION_ATTEMPTS - 1:
-                    await asyncio.sleep(2)
-                    continue
-
-                return None
-
-        return None
+        return LLMResponse(
+            content=response_text,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            context_used=prompt_tokens + completion_tokens,
+            context_limit=self.context_window,
+            was_truncated=False
+        )
 
     def extract_translation(self, response: str) -> Optional[str]:
         """
@@ -495,18 +401,31 @@ class MLXProvider(LLMProvider):
             if cleaned and cleaned.strip():
                 return cleaned.strip()
 
-        # For Qwen thinking models, assistant prefill contains <TRANSLATION> tag
-        # so the response may only have content + closing tag
+        # For Qwen thinking models, handle multiple output formats
         if self._is_qwen_thinking:
             from src.config import TRANSLATE_TAG_IN, TRANSLATE_TAG_OUT
+            import re
+
             cleaned = self._clean_model_artifacts(response)
-            # Try standard extraction first
+
+            # Try standard extraction first (with <TRANSLATION> tags)
             result = self._extractor.extract(cleaned)
             if result:
                 return result
+
+            # If extraction failed, check for "Translation:" format (Qwen thinking mode)
+            # Qwen often outputs "Translation:" followed by content instead of tags
+            translation_pattern = r'(?:Translation:|翻译:)?\s*(.*?)(?=$\n*\d+\.|\n*\Z)'
+            translation_match = re.search(translation_pattern, cleaned, re.DOTALL)
+            if translation_match:
+                extracted = translation_match.group(1).strip()
+                if extracted and len(extracted) > 10:  # Ensure we got actual content
+                    return extracted
+
             # If extraction failed, check if we need to add the opening tag
             if TRANSLATE_TAG_OUT in cleaned and TRANSLATE_TAG_IN not in cleaned:
                 return self._extractor.extract(TRANSLATE_TAG_IN + cleaned)
+
             # No tags at all - return cleaned content directly
             if cleaned and cleaned.strip():
                 return cleaned.strip()

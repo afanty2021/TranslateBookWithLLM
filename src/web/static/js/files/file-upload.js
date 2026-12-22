@@ -5,13 +5,55 @@
  * Manages output filename generation and file queue management.
  */
 
+import { describeApiError } from '../core/api-errors.js';
 import { StateManager } from '../core/state-manager.js';
 import { ApiClient } from '../core/api-client.js';
 import { MessageLogger } from '../ui/message-logger.js';
 import { DomHelpers } from '../ui/dom-helpers.js';
 import { StatusManager } from '../utils/status-manager.js';
+import { QuickTestManager } from '../translation/quick-test.js';
+import { t } from '../i18n/i18n.js';
+import { getFileIcon, createCompactEPUBIcon } from './file-icons.js';
+import { FileActions } from './file-actions.js';
 
 const FILE_QUEUE_STORAGE_KEY = 'tbl_file_queue';
+
+/**
+ * Internal file-queue statuses (written by batch-controller.js and
+ * translation-tracker.js, persisted in localStorage) mapped to their locale
+ * keys. Keyed by the lower-cased status so the lower-case server statuses
+ * that `finishCurrentFileTranslation` stores on the file object map too.
+ */
+const FILE_STATUS_KEYS = {
+    'queued': 'translation:file_status_queued',
+    'preparing...': 'translation:file_status_preparing',
+    'submitted': 'translation:file_status_submitted',
+    'processing': 'translation:file_status_processing',
+    'running': 'translation:file_status_processing',
+    'completed': 'translation:file_status_completed',
+    'partial': 'translation:file_status_partial',
+    'interrupted': 'translation:file_status_interrupted',
+    'rate limited': 'translation:file_status_rate_limited',
+    'rate_limited': 'translation:file_status_rate_limited',
+    'error': 'translation:file_status_error',
+    'unknown_error': 'translation:file_status_error',
+    'error: missing api key': 'translation:file_status_missing_api_key',
+    'path error': 'translation:file_status_path_error',
+    'initiation error': 'translation:file_status_initiation_error',
+};
+
+/**
+ * Localized label for an internal file-queue status. Must be called at render
+ * time (never cached) so the label follows the current UI language. An
+ * unknown status is shown as-is rather than hidden.
+ * @param {string} status - Internal status ('Queued', 'Processing', ...)
+ * @returns {string} Localized label
+ */
+export function getFileStatusLabel(status) {
+    if (status === null || status === undefined) return '';
+    const key = FILE_STATUS_KEYS[String(status).trim().toLowerCase()];
+    return key ? t(key) : String(status);
+}
 
 // Track the last uploaded file for language synchronization
 let lastUploadedFileName = null;
@@ -156,6 +198,10 @@ export const FileUpload = {
         // Restore file queue from localStorage synchronously first
         // This ensures files are available immediately on page load
         this.restoreFileQueueSync();
+        // Reflect any restored operation in the drop-zone locking state.
+        this.refreshZoneLocking();
+        // The queue rows are built with t(): rebuild them on a UI language switch.
+        window.addEventListener('localeChanged', () => this.updateFileDisplay());
         // Then verify files exist on server after a delay
         setTimeout(() => this.verifyAndCleanupFileQueue(), 1000);
     },
@@ -254,7 +300,7 @@ export const FileUpload = {
      */
     async _triggerAutoDetection() {
         if (!lastUploadedFileName) {
-            MessageLogger.showMessage('No file uploaded yet. Upload a file to auto-detect its language.', 'info');
+            MessageLogger.showMessage(t('translation:no_file_uploaded_yet'), 'info');
             return;
         }
 
@@ -262,12 +308,12 @@ export const FileUpload = {
         const file = filesToProcess.find(f => f.name === lastUploadedFileName);
 
         if (!file) {
-            MessageLogger.showMessage('File not found in queue.', 'error');
+            MessageLogger.showMessage(t('translation:file_not_in_queue'), 'error');
             return;
         }
 
         if (!file.filePath) {
-            MessageLogger.showMessage('File path not available for language detection.', 'error');
+            MessageLogger.showMessage(t('translation:file_no_path'), 'error');
             return;
         }
 
@@ -276,8 +322,10 @@ export const FileUpload = {
             const success = setLanguageInSelect('sourceLang', file.detectedLanguage);
             if (success) {
                 MessageLogger.showMessage(
-                    `Using previously detected language: ${file.detectedLanguage} ` +
-                    `(${(file.languageConfidence * 100).toFixed(0)}% confidence)`,
+                    t('translation:lang_already_detected', {
+                        lang: file.detectedLanguage,
+                        confidence: (file.languageConfidence * 100).toFixed(0)
+                    }),
                     'success'
                 );
             }
@@ -285,7 +333,7 @@ export const FileUpload = {
         }
 
         // Call the API to detect language
-        MessageLogger.showMessage(`Detecting language for ${file.name}...`, 'info');
+        MessageLogger.showMessage(t('translation:lang_detecting', { name: file.name }), 'info');
 
         try {
             const result = await ApiClient.detectLanguage(file.filePath);
@@ -302,15 +350,16 @@ export const FileUpload = {
 
                     if (!success) {
                         MessageLogger.showMessage(
-                            `Language detected but not in list: ${result.detected_language}`,
+                            t('translation:lang_detected_not_in_list', { lang: result.detected_language }),
                             'info'
                         );
                     }
                 } else {
                     MessageLogger.showMessage(
-                        `Low confidence detection: ${result.detected_language} ` +
-                        `(${(result.language_confidence * 100).toFixed(0)}% confidence). ` +
-                        `Please select the source language manually.`,
+                        t('translation:lang_low_confidence', {
+                            lang: result.detected_language,
+                            confidence: (result.language_confidence * 100).toFixed(0)
+                        }),
                         'warning'
                     );
                 }
@@ -320,27 +369,14 @@ export const FileUpload = {
                 this._saveFileQueue();
                 this.updateFileDisplay();
             } else {
-                MessageLogger.showMessage('Could not detect language from file content.', 'warning');
+                MessageLogger.showMessage(t('translation:lang_detection_no_result'), 'warning');
             }
         } catch (error) {
-            MessageLogger.showMessage(`Language detection failed: ${error.message}`, 'error');
+            MessageLogger.showMessage(t('translation:lang_detection_failed', { error: error.message }), 'error');
         }
     },
 
-    /**
-     * Get the name of the last uploaded file
-     * @returns {string|null} Last uploaded filename
-     */
-    getLastUploadedFileName() {
-        return lastUploadedFileName;
-    },
 
-    /**
-     * Clear the last uploaded file tracking
-     */
-    clearLastUploadedFile() {
-        lastUploadedFileName = null;
-    },
 
     /**
      * Set a file as the active file for editing
@@ -357,7 +393,7 @@ export const FileUpload = {
 
         // Only allow setting as active if file is still Queued
         if (file.status !== 'Queued') {
-            MessageLogger.showMessage(`Cannot edit file '${filename}' - it's already being processed.`, 'info');
+            MessageLogger.showMessage(t('translation:cannot_edit_file_processing', { name: filename }), 'info');
             return false;
         }
 
@@ -488,7 +524,9 @@ export const FileUpload = {
                 translationId: f.translationId,
                 detectedLanguage: f.detectedLanguage,
                 languageConfidence: f.languageConfidence,
-                thumbnail: f.thumbnail
+                thumbnail: f.thumbnail,
+                operation: f.operation || 'translate',
+                refineAfter: !!f.refineAfter
             }));
             localStorage.setItem(FILE_QUEUE_STORAGE_KEY, JSON.stringify(serializableFiles));
         } catch {
@@ -596,46 +634,6 @@ export const FileUpload = {
         }
     },
 
-    /**
-     * Restore file queue from localStorage and verify files exist
-     * @deprecated Use restoreFileQueueSync() followed by verifyAndCleanupFileQueue() instead
-     */
-    async restoreFileQueue() {
-        try {
-            const stored = localStorage.getItem(FILE_QUEUE_STORAGE_KEY);
-            if (!stored) return;
-
-            const savedFiles = JSON.parse(stored);
-            if (!Array.isArray(savedFiles) || savedFiles.length === 0) return;
-
-            // Get file paths to verify
-            const filePaths = savedFiles.map(f => f.filePath);
-
-            // Verify which files still exist on the server
-            const verification = await ApiClient.verifyUploadedFiles(filePaths);
-
-            // Filter to only existing files
-            const existingFilePaths = new Set(verification.existing || []);
-            const restoredFiles = savedFiles.filter(f => existingFilePaths.has(f.filePath));
-
-            if (restoredFiles.length > 0) {
-                // Restore files to state (reset status to Queued for non-completed files)
-                const filesToRestore = restoredFiles.map(f => ({
-                    ...f,
-                    status: f.status === 'Completed' ? 'Completed' : 'Queued'
-                }));
-
-                StateManager.setState('files.toProcess', filesToRestore);
-                this.notifyFileListChanged();
-            }
-
-            // Update localStorage with only existing files
-            this._saveFileQueue();
-
-        } catch {
-            // Failed to restore file queue
-        }
-    },
 
     /**
      * Get current source language from form
@@ -665,28 +663,40 @@ export const FileUpload = {
      * Set up drag and drop event handlers
      */
     setupDragDrop() {
-        const uploadArea = DomHelpers.getElement('fileUpload');
-        if (!uploadArea) {
-            return;
-        }
+        // The secondary zone's operation follows its mode switch, so it is
+        // read at drop time rather than fixed here.
+        const zones = [
+            { id: 'fileUpload', getOperation: () => 'translate' },
+            { id: 'fileUploadRefine', getOperation: () => this.getPostMode() }
+        ];
+        zones.forEach(({ id, getOperation }) => {
+            const uploadArea = DomHelpers.getElement(id);
+            if (!uploadArea) return;
 
-        uploadArea.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            DomHelpers.addClass(uploadArea, 'dragging');
-        });
-
-        uploadArea.addEventListener('dragleave', () => {
-            DomHelpers.removeClass(uploadArea, 'dragging');
-        });
-
-        uploadArea.addEventListener('drop', (e) => {
-            e.preventDefault();
-            DomHelpers.removeClass(uploadArea, 'dragging');
-
-            const files = e.dataTransfer.files;
-            if (files.length > 0) {
-                this.handleFiles(Array.from(files));
-            }
+            uploadArea.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                if (uploadArea.classList.contains('zone-disabled')) return;
+                DomHelpers.addClass(uploadArea, 'dragging');
+            });
+            uploadArea.addEventListener('dragleave', () => {
+                DomHelpers.removeClass(uploadArea, 'dragging');
+            });
+            uploadArea.addEventListener('drop', (e) => {
+                e.preventDefault();
+                DomHelpers.removeClass(uploadArea, 'dragging');
+                const operation = getOperation();
+                if (uploadArea.classList.contains('zone-disabled')) {
+                    MessageLogger.showMessage(
+                        t('translation:zone_locked', { operation }),
+                        'info'
+                    );
+                    return;
+                }
+                const files = e.dataTransfer.files;
+                if (files.length > 0) {
+                    this.handleFiles(Array.from(files), operation);
+                }
+            });
         });
     },
 
@@ -700,28 +710,166 @@ export const FileUpload = {
                 this.handleFileSelect(e);
             });
         }
+        const fileInputRefine = DomHelpers.getElement('fileInputRefine');
+        if (fileInputRefine) {
+            fileInputRefine.addEventListener('change', (e) => {
+                this.handleFileSelectPost(e);
+            });
+        }
+        this.setupPostModeSwitch();
     },
 
     /**
-     * Handle file selection from input
+     * Wire the mode switch of the "already translated" zone. Clicks on the
+     * switch must not bubble to the zone, which would open the file picker.
+     */
+    setupPostModeSwitch() {
+        const zone = DomHelpers.getElement('fileUploadRefine');
+        if (!zone) return;
+        zone.querySelectorAll('.post-mode-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (btn.disabled) return;
+                this.setPostMode(btn.dataset.mode);
+                this._retargetQueuedPostFiles(btn.dataset.mode);
+            });
+        });
+    },
+
+    /**
+     * Switch every queued refine / term-fix file to `mode`. Both operations
+     * share the same upload and the same single-language setup, so only the
+     * `operation` field changes.
+     * @param {'refine'|'term_fix'} mode
+     */
+    _retargetQueuedPostFiles(mode) {
+        const filesToProcess = StateManager.getState('files.toProcess') || [];
+        let changed = false;
+        filesToProcess.forEach(f => {
+            const isPost = f.operation === 'refine' || f.operation === 'term_fix';
+            if (isPost && f.status === 'Queued' && f.operation !== mode) {
+                f.operation = mode;
+                changed = true;
+            }
+        });
+        if (!changed) return;
+        StateManager.setState('files.toProcess', filesToProcess);
+        this.notifyFileListChanged();
+        window.dispatchEvent(new CustomEvent('translationOptionsChanged'));
+    },
+
+    /**
+     * Current operation of the "already translated" zone.
+     * @returns {'refine'|'term_fix'}
+     */
+    getPostMode() {
+        const zone = DomHelpers.getElement('fileUploadRefine');
+        return zone?.dataset.zone === 'term_fix' ? 'term_fix' : 'refine';
+    },
+
+    /**
+     * Switch the "already translated" zone between refine and term_fix.
+     * @param {'refine'|'term_fix'} mode
+     */
+    setPostMode(mode) {
+        const zone = DomHelpers.getElement('fileUploadRefine');
+        if (!zone || (mode !== 'refine' && mode !== 'term_fix')) return;
+        zone.dataset.zone = mode;
+        zone.querySelectorAll('.post-mode-btn').forEach(btn => {
+            const active = btn.dataset.mode === mode;
+            btn.classList.toggle('active', active);
+            btn.setAttribute('aria-checked', active ? 'true' : 'false');
+        });
+        zone.querySelectorAll('.post-mode-help').forEach(p => {
+            p.classList.toggle('hidden', p.dataset.mode !== mode);
+        });
+        const icon = DomHelpers.getElement('postZoneIcon');
+        if (icon) icon.textContent = mode === 'term_fix' ? 'spellcheck' : 'auto_fix_high';
+    },
+
+    /**
+     * Handle file selection from input (Translate zone)
      * @param {Event} event - Change event from file input
      */
     handleFileSelect(event) {
         const files = event.target.files;
         if (files.length > 0) {
-            this.handleFiles(Array.from(files));
-            // Clear input so same file can be selected again
+            this.handleFiles(Array.from(files), 'translate');
             DomHelpers.setValue('fileInput', '');
         }
     },
 
     /**
+     * Handle file selection from input ("already translated" zone): the
+     * operation is whatever the zone's mode switch currently shows.
+     * @param {Event} event - Change event from file input
+     */
+    handleFileSelectPost(event) {
+        const files = event.target.files;
+        if (files.length > 0) {
+            this.handleFiles(Array.from(files), this.getPostMode());
+            DomHelpers.setValue('fileInputRefine', '');
+        }
+    },
+
+    /**
+     * Resolve the current queue's operation, or null if the queue is empty.
+     * @returns {string|null}
+     */
+    getQueueOperation() {
+        const filesToProcess = StateManager.getState('files.toProcess') || [];
+        const inFlight = filesToProcess.find(f => f.status === 'Queued' || f.status === 'Preparing...' || f.status === 'Submitted');
+        return inFlight ? (inFlight.operation || 'translate') : null;
+    },
+
+    /**
+     * Apply the zone locking rule: once the queue has a chosen operation,
+     * the other drop zones are disabled until the queue empties.
+     */
+    refreshZoneLocking() {
+        const op = this.getQueueOperation();
+        const translateZone = DomHelpers.getElement('fileUpload');
+        if (translateZone) translateZone.classList.toggle('zone-disabled', !!op && op !== 'translate');
+
+        // The "already translated" zone stays usable for its queued operation,
+        // with the switch pinned to that mode. While the files are still
+        // waiting, the switch can retarget them (refine <-> term fix); once
+        // one has left the "Queued" state the other mode is locked.
+        const postZone = DomHelpers.getElement('fileUploadRefine');
+        if (!postZone) return;
+        const postOpQueued = op === 'refine' || op === 'term_fix';
+        postZone.classList.toggle('zone-disabled', !!op && !postOpQueued);
+        // Drives the stronger "chosen" styling of the mode switch.
+        postZone.classList.toggle('has-files', postOpQueued);
+        if (postOpQueued) this.setPostMode(op);
+        const filesToProcess = StateManager.getState('files.toProcess') || [];
+        const postStarted = postOpQueued && (
+            StateManager.getState('translation.isBatchActive')
+            || filesToProcess.some(f =>
+                (f.operation === 'refine' || f.operation === 'term_fix') && f.status !== 'Queued')
+        );
+        postZone.querySelectorAll('.post-mode-btn').forEach(btn => {
+            btn.disabled = postStarted && btn.dataset.mode !== op;
+        });
+    },
+
+    /**
      * Handle multiple files (from drag-drop or file input)
      * @param {File[]} files - Array of files
+     * @param {string} operation - 'translate' or 'refine'
      */
-    async handleFiles(files) {
+    async handleFiles(files, operation = 'translate') {
+        const currentOp = this.getQueueOperation();
+        if (currentOp && currentOp !== operation) {
+            MessageLogger.showMessage(
+                t('translation:zone_locked_current', { current: currentOp }),
+                'warning'
+            );
+            return;
+        }
+
         for (const file of files) {
-            await this.addFileToQueue(file);
+            await this.addFileToQueue(file, operation);
         }
 
         // Trigger UI update
@@ -731,14 +879,15 @@ export const FileUpload = {
     /**
      * Add a file to the processing queue
      * @param {File} file - File to add
+     * @param {string} operation - 'translate' or 'refine'
      */
-    async addFileToQueue(file) {
+    async addFileToQueue(file, operation = 'translate') {
         // Get current files from state
         const filesToProcess = StateManager.getState('files.toProcess') || [];
 
         // Check for duplicates
         if (filesToProcess.find(f => f.name === file.name)) {
-            MessageLogger.showMessage(`File '${file.name}' is already in the list.`, 'info');
+            MessageLogger.showMessage(t('translation:file_duplicate', { name: file.name }), 'info');
             return;
         }
 
@@ -748,20 +897,35 @@ export const FileUpload = {
         const outputFilename = generateOutputFilename(file, outputPattern);
         const fileExtension = file.name.split('.').pop().toLowerCase();
 
-        MessageLogger.showMessage(`Uploading file: ${file.name}...`, 'info');
+        MessageLogger.showMessage(t('translation:file_uploading', { name: file.name }), 'info', 4000);
 
         try {
             // Upload file using ApiClient
             const uploadResult = await ApiClient.uploadFile(file);
 
-            // Determine initial source language:
-            // - Use detected language if confidence >= 70%
-            // - Otherwise use current form value
+            // Determine the file's working language:
+            // - Refine: target = file's own language (auto-detected or current target)
+            // - Translate: source from detection / current value, target from current value
             let initialSourceLanguage;
-            if (uploadResult.detected_language && uploadResult.language_confidence >= 0.7) {
-                initialSourceLanguage = uploadResult.detected_language;
+            let initialTargetLanguage;
+
+            if (operation === 'refine' || operation === 'term_fix') {
+                // Monolingual refinement / term fix: a single language. Prefer detected, else current target.
+                if (uploadResult.detected_language && uploadResult.language_confidence >= 0.7) {
+                    initialTargetLanguage = uploadResult.detected_language;
+                } else {
+                    initialTargetLanguage = this._getCurrentTargetLanguage()
+                        || this._getCurrentSourceLanguage()
+                        || (uploadResult.detected_language || '');
+                }
+                initialSourceLanguage = initialTargetLanguage;
             } else {
-                initialSourceLanguage = this._getCurrentSourceLanguage();
+                if (uploadResult.detected_language && uploadResult.language_confidence >= 0.7) {
+                    initialSourceLanguage = uploadResult.detected_language;
+                } else {
+                    initialSourceLanguage = this._getCurrentSourceLanguage();
+                }
+                initialTargetLanguage = this._getCurrentTargetLanguage();
             }
 
             // Create file object
@@ -774,13 +938,15 @@ export const FileUpload = {
                 outputFilename: outputFilename,
                 size: file.size,
                 sourceLanguage: initialSourceLanguage,
-                targetLanguage: this._getCurrentTargetLanguage(),
+                targetLanguage: initialTargetLanguage,
                 translationId: null,
                 result: null,
                 content: null,
                 detectedLanguage: uploadResult.detected_language || null,
                 languageConfidence: uploadResult.language_confidence || null,
-                thumbnail: uploadResult.thumbnail || null  // EPUB cover thumbnail
+                thumbnail: uploadResult.thumbnail || null,  // EPUB cover thumbnail
+                operation: operation,
+                refineAfter: false
             };
 
             // Add to state
@@ -790,18 +956,24 @@ export const FileUpload = {
             // Track this as the last uploaded file for language sync
             lastUploadedFileName = file.name;
 
-            // Auto-update source language field if detected with good confidence
-            if (uploadResult.detected_language && uploadResult.language_confidence >= 0.7) {
+            // Auto-update top language fields for translate items only; refine
+            // items live with their own single language and don't propagate up
+            // (avoids polluting the source/target dropdowns).
+            if (operation === 'translate'
+                && uploadResult.detected_language
+                && uploadResult.language_confidence >= 0.7) {
                 const sourceLangInput = DomHelpers.getElement('sourceLang');
 
                 if (sourceLangInput) {
-                    // Update the form to match the detected language - silent when successful
                     const success = setLanguageInSelect('sourceLang', uploadResult.detected_language);
 
                     if (!success) {
                         MessageLogger.showMessage(
-                            `File '${file.name}' (${uploadResult.file_type}) uploaded. ` +
-                            `Language detected but not in list: ${uploadResult.detected_language}`,
+                            t('translation:file_uploaded_lang_not_in_list', {
+                                name: file.name,
+                                type: uploadResult.file_type,
+                                lang: uploadResult.detected_language
+                            }),
                             'info'
                         );
                     }
@@ -810,7 +982,7 @@ export const FileUpload = {
 
         } catch (error) {
             MessageLogger.showMessage(
-                `Failed to upload file '${file.name}': ${error.message}`,
+                t('translation:file_upload_failed', { name: file.name, error: describeApiError(error) }),
                 'error'
             );
         }
@@ -849,6 +1021,11 @@ export const FileUpload = {
                     };
                 }
 
+                // Header row groups icon, info, and remove button so the cost
+                // badge (added below) can sit on its own line inside the li.
+                const header = document.createElement('div');
+                header.className = 'file-item-header';
+
                 // Icon/thumbnail container
                 const iconContainer = document.createElement('span');
                 iconContainer.className = 'file-icon';
@@ -862,16 +1039,16 @@ export const FileUpload = {
 
                     // Fallback to generic SVG on error
                     img.onerror = () => {
-                        iconContainer.innerHTML = this._createGenericEPUBIcon();
+                        iconContainer.innerHTML = createCompactEPUBIcon();
                     };
 
                     iconContainer.appendChild(img);
                 } else {
                     // Generic icons
-                    iconContainer.innerHTML = this._getFileIcon(file.fileType);
+                    iconContainer.innerHTML = getFileIcon(file.fileType, { compact: true });
                 }
 
-                li.appendChild(iconContainer);
+                header.appendChild(iconContainer);
 
                 // File info
                 const infoSpan = document.createElement('span');
@@ -881,8 +1058,16 @@ export const FileUpload = {
                 const fileNameText = document.createTextNode(`${file.name} (${(file.size / 1024).toFixed(2)} KB) `);
                 infoSpan.appendChild(fileNameText);
 
-                // Add language pair display (read-only)
-                if (file.sourceLanguage && file.targetLanguage) {
+                // Add language pair display (read-only summary)
+                const op = file.operation || 'translate';
+                if ((op === 'refine' || op === 'term_fix') && file.targetLanguage) {
+                    const langSpan = document.createElement('span');
+                    langSpan.className = 'file-languages';
+                    langSpan.style.fontSize = '0.85em';
+                    langSpan.style.color = '#6b7280';
+                    langSpan.textContent = `[${file.targetLanguage}] `;
+                    infoSpan.appendChild(langSpan);
+                } else if (file.sourceLanguage && file.targetLanguage) {
                     const langSpan = document.createElement('span');
                     langSpan.className = 'file-languages';
                     langSpan.style.fontSize = '0.85em';
@@ -893,7 +1078,7 @@ export const FileUpload = {
 
                 const statusSpan = document.createElement('span');
                 statusSpan.className = 'file-status';
-                statusSpan.textContent = `(${file.status})`;
+                statusSpan.textContent = `(${getFileStatusLabel(file.status)})`;
 
                 infoSpan.appendChild(statusSpan);
 
@@ -901,25 +1086,79 @@ export const FileUpload = {
                 if (isActiveFile) {
                     const activeBadge = document.createElement('span');
                     activeBadge.className = 'file-active-badge';
-                    activeBadge.innerHTML = '<span class="material-symbols-outlined" style="font-size: 12px;">edit</span> Active';
+                    activeBadge.innerHTML = `<span class="material-symbols-outlined" style="font-size: 12px;">edit</span> ${t('translation:active_badge')}`;
                     infoSpan.appendChild(activeBadge);
                 }
 
-                li.appendChild(infoSpan);
+                header.appendChild(infoSpan);
+
+                // Quick LLM test button — grabs 5 segments from this file and
+                // translates them once with the currently-selected LLM/options,
+                // so the user can eyeball quality before a big run. Queued only.
+                // A term fix has its own preview ("Check matches" in its panel).
+                // The source-file shortcuts (open with the OS default app /
+                // show in folder) follow it on the same line.
+                const sideActions = document.createElement('div');
+                sideActions.className = 'file-side-actions';
+
+                if (file.status === 'Queued' && op !== 'term_fix') {
+                    const testBtn = document.createElement('button');
+                    testBtn.className = 'file-test-btn';
+                    testBtn.title = t('translation:quicktest_button_title');
+                    testBtn.setAttribute('aria-label', t('translation:quicktest_button_title'));
+                    testBtn.innerHTML = `<span class="material-symbols-outlined">science</span><span class="file-test-btn-label">${DomHelpers.escapeHtml(t('translation:quicktest_button_label'))}</span>`;
+                    testBtn.onclick = (e) => {
+                        e.stopPropagation();
+                        QuickTestManager.open(file);
+                    };
+                    sideActions.appendChild(testBtn);
+                }
+
+                if (file.filePath) {
+                    sideActions.appendChild(this._buildSourceActions(file));
+                }
+
+                if (sideActions.childElementCount > 0) {
+                    header.appendChild(sideActions);
+                }
 
                 // Remove button
                 const removeBtn = document.createElement('button');
                 removeBtn.className = 'file-remove-btn';
-                removeBtn.title = 'Remove file';
+                removeBtn.title = t('translation:remove_file_title');
                 removeBtn.innerHTML = '<span class="material-symbols-outlined">close</span>';
                 removeBtn.onclick = (e) => {
                     e.stopPropagation();
                     this.removeFile(file.name);
                 };
-                li.appendChild(removeBtn);
+                header.appendChild(removeBtn);
+
+                li.appendChild(header);
+
+                // Per-file controls: operation badge, language dropdown(s),
+                // and a "Refine after" toggle for translate items.
+                if (file.status === 'Queued') {
+                    li.appendChild(this._buildFileControls(file));
+                }
+
+                // Cost badge slot — filled by CostEstimator. Identified by file
+                // path (or name as fallback) so the estimator can target it.
+                if (file.status === 'Queued') {
+                    const costBadge = document.createElement('div');
+                    costBadge.className = 'cost-badge file-cost-badge';
+                    costBadge.setAttribute(
+                        'data-cost-badge-for',
+                        file.filePath || file.name
+                    );
+                    costBadge.style.display = 'none';
+                    li.appendChild(costBadge);
+                }
 
                 fileListContainer.appendChild(li);
             });
+
+            // Make sure the inactive drop zone is locked when the queue is busy.
+            this.refreshZoneLocking();
 
             // Show file info section
             DomHelpers.show(fileInfo);
@@ -937,6 +1176,188 @@ export const FileUpload = {
             if (translateBtn) {
                 translateBtn.disabled = true;
             }
+
+            // Empty queue: unlock both drop zones.
+            this.refreshZoneLocking();
+        }
+    },
+
+    /**
+     * Build the per-file controls row.
+     * @param {Object} file - File object
+     * @returns {HTMLElement}
+     * @private
+     */
+    _buildFileControls(file) {
+        const wrap = document.createElement('div');
+        wrap.className = 'file-item-controls';
+
+        const op = file.operation || 'translate';
+
+        // Operation badge
+        const badge = document.createElement('span');
+        badge.className = `file-op-badge op-${op}`;
+        const badgeKeys = {
+            refine: 'translation:op_badge_refine',
+            term_fix: 'translation:op_badge_term_fix',
+        };
+        badge.textContent = t(badgeKeys[op] || 'translation:op_badge_translate');
+        wrap.appendChild(badge);
+
+        // Build a small language <select> reusing options from the matching
+        // main dropdown so the per-file list stays in sync with the global
+        // one. Cloning the wrong main select (e.g. targetLang for a source
+        // field) would silently drop options that only exist on one side,
+        // most notably "Auto-detect from file..." on #sourceLang.
+        const buildLangSelect = (currentValue, ariaLabel, onChange, mainSelectId) => {
+            const select = document.createElement('select');
+            select.setAttribute('aria-label', ariaLabel);
+            const mainSelect = DomHelpers.getElement(mainSelectId);
+            if (mainSelect) {
+                const cloned = mainSelect.cloneNode(true);
+                select.innerHTML = cloned.innerHTML;
+            }
+
+            // Reset `selected` carried over from the main dropdown: without
+            // this, an empty per-file value silently inherits whatever the
+            // global Source/Target dropdown was set to.
+            for (const option of select.options) {
+                option.selected = false;
+            }
+
+            let matched = false;
+            for (const option of select.options) {
+                if (!option.value || option.value === 'Other') continue;
+                if (currentValue
+                    && option.value.toLowerCase() === currentValue.toLowerCase()) {
+                    option.selected = true;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched && currentValue) {
+                const opt = document.createElement('option');
+                opt.value = currentValue;
+                opt.textContent = currentValue;
+                opt.selected = true;
+                select.appendChild(opt);
+            }
+
+            select.onclick = (e) => e.stopPropagation();
+            select.onchange = (e) => {
+                e.stopPropagation();
+                onChange(select.value);
+            };
+            return select;
+        };
+
+        if (op === 'translate') {
+            // Source language dropdown
+            const srcLabel = document.createElement('label');
+            srcLabel.textContent = t('translation:per_file_source');
+            const srcSelect = buildLangSelect(
+                file.sourceLanguage,
+                t('translation:per_file_source'),
+                (val) => this._updateFileField(file.name, 'sourceLanguage', val),
+                'sourceLang'
+            );
+            srcLabel.appendChild(srcSelect);
+            wrap.appendChild(srcLabel);
+
+            // Target language dropdown
+            const tgtLabel = document.createElement('label');
+            tgtLabel.textContent = t('translation:per_file_target');
+            const tgtSelect = buildLangSelect(
+                file.targetLanguage,
+                t('translation:per_file_target'),
+                (val) => this._updateFileField(file.name, 'targetLanguage', val),
+                'targetLang'
+            );
+            tgtLabel.appendChild(tgtSelect);
+            wrap.appendChild(tgtLabel);
+
+            // Refine-after toggle
+            const refineLabel = document.createElement('label');
+            refineLabel.title = t('translation:per_file_refine_after_title');
+            const refineCheckbox = document.createElement('input');
+            refineCheckbox.type = 'checkbox';
+            refineCheckbox.checked = !!file.refineAfter;
+            refineCheckbox.onclick = (e) => e.stopPropagation();
+            refineCheckbox.onchange = (e) => {
+                e.stopPropagation();
+                this._updateFileField(file.name, 'refineAfter', refineCheckbox.checked);
+            };
+            refineLabel.appendChild(refineCheckbox);
+            refineLabel.appendChild(
+                document.createTextNode(' ' + t('translation:per_file_refine_after'))
+            );
+            wrap.appendChild(refineLabel);
+        } else {
+            // Refine / term fix: single language dropdown (the file's own language)
+            const langLabel = document.createElement('label');
+            langLabel.textContent = t('translation:per_file_language');
+            const langSelect = buildLangSelect(
+                file.targetLanguage,
+                t('translation:per_file_language'),
+                (val) => {
+                    // For refine and term fix, source == target (monolingual)
+                    this._updateFileField(file.name, 'targetLanguage', val);
+                    this._updateFileField(file.name, 'sourceLanguage', val);
+                },
+                'targetLang'
+            );
+            langLabel.appendChild(langSelect);
+            wrap.appendChild(langLabel);
+        }
+
+        return wrap;
+    },
+
+    /**
+     * Compact open / reveal buttons for the queued source file, the same
+     * actions as the Files tab. The upload's stored name carries a random
+     * prefix, so the /api/files/<name> routes resolve it under uploads/.
+     * @private
+     */
+    _buildSourceActions(file) {
+        const storedName = file.filePath.split(/[\\/]/).pop();
+        const group = FileActions.createActionGroup({
+            actions: ['open', 'reveal'],
+            filename: storedName
+        });
+        group.classList.add('file-source-actions');
+        // Let the stylesheet size the icons like the quick-test button's.
+        group.querySelectorAll('.material-symbols-outlined')
+            .forEach(icon => icon.style.removeProperty('font-size'));
+        // The row itself selects the active file on click.
+        group.addEventListener('click', (e) => e.stopPropagation());
+        return group;
+    },
+
+    /**
+     * Update a single field on a queued file and persist.
+     * @private
+     */
+    _updateFileField(filename, field, value) {
+        const filesToProcess = StateManager.getState('files.toProcess') || [];
+        const fileIndex = filesToProcess.findIndex(f => f.name === filename);
+        if (fileIndex === -1) return;
+        if (filesToProcess[fileIndex].status !== 'Queued') return;
+        filesToProcess[fileIndex][field] = value;
+        StateManager.setState('files.toProcess', filesToProcess);
+        this._saveFileQueue();
+
+        // Fields that affect cost estimation or the settings summary need to
+        // notify listeners; without this the per-file "Refine after" toggle
+        // would silently double the inference cost without refreshing the
+        // displayed estimate. We dispatch the existing global event rather
+        // than poking the cost estimator directly to keep this module
+        // dependency-free.
+        const costRelevant = new Set([
+            'refineAfter', 'operation', 'sourceLanguage', 'targetLanguage',
+        ]);
+        if (costRelevant.has(field)) {
+            window.dispatchEvent(new CustomEvent('translationOptionsChanged'));
         }
     },
 
@@ -979,42 +1400,5 @@ export const FileUpload = {
         StateManager.setState('files.toProcess', []);
         lastUploadedFileName = null;
         this.notifyFileListChanged();
-    },
-
-    /**
-     * Get file icon based on file type
-     * @param {string} fileType - File type ('txt', 'epub', 'srt')
-     * @returns {string} HTML string for icon
-     */
-    _getFileIcon(fileType) {
-        if (fileType === 'epub') {
-            return this._createGenericEPUBIcon();
-        } else if (fileType === 'srt') {
-            return '🎬';
-        }
-        return '📄';
-    },
-
-    /**
-     * Create generic EPUB icon as SVG
-     * @returns {string} SVG HTML string
-     */
-    _createGenericEPUBIcon() {
-        return `
-            <svg class="generic-epub-icon" viewBox="0 0 48 64" xmlns="http://www.w3.org/2000/svg">
-                <!-- Book cover -->
-                <rect x="8" y="4" width="32" height="56" rx="2"
-                      fill="#5a8ee8" stroke="#3676d8" stroke-width="2"/>
-                <!-- Book spine line -->
-                <path d="M8 12 L40 12" stroke="#3676d8" stroke-width="1.5"/>
-                <!-- Text lines -->
-                <path d="M12 20 L36 20 M12 28 L36 28 M12 36 L30 36"
-                      stroke="white" stroke-width="2" stroke-linecap="round" opacity="0.8"/>
-                <!-- EPUB badge -->
-                <circle cx="24" cy="48" r="4" fill="white" opacity="0.9"/>
-                <text x="24" y="51" text-anchor="middle" font-size="5"
-                      fill="#3676d8" font-weight="bold">E</text>
-            </svg>
-        `;
     }
 };

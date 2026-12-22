@@ -12,6 +12,7 @@ import { MessageLogger } from './message-logger.js';
 import { ApiKeyUtils } from '../utils/api-key-utils.js';
 import { TranslationTracker } from '../translation/translation-tracker.js';
 import { SettingsManager } from '../core/settings-manager.js';
+import { t } from '../i18n/i18n.js';
 
 /**
  * Set default language in select/input
@@ -67,6 +68,12 @@ export const FormManager = {
         this.setupEventListeners();
         this.loadDefaultConfig();
         this.loadCustomInstructions();
+
+        // The Styles tab (style-manager.js) owns the Custom_Instructions
+        // CRUD flows; it never writes to #customInstructionSelect directly,
+        // it only signals that the on-disk list changed so this dropdown
+        // stays in sync without a page reload.
+        window.addEventListener('customInstructionsChanged', () => this.loadCustomInstructions());
     },
 
     /**
@@ -97,27 +104,6 @@ export const FormManager = {
             });
         }
 
-        // Prompt options checkboxes - keep section open if any is checked
-        const textCleanup = DomHelpers.getElement('textCleanup');
-        const refineTranslation = DomHelpers.getElement('refineTranslation');
-        const bilingualMode = DomHelpers.getElement('bilingualMode');
-        const customInstructionSelect = DomHelpers.getElement('customInstructionSelect');
-
-        [textCleanup, refineTranslation, bilingualMode].forEach(checkbox => {
-            if (checkbox) {
-                checkbox.addEventListener('change', () => {
-                    this.handlePromptOptionChange();
-                });
-            }
-        });
-
-        // Custom instruction select - keep section open if a file is selected
-        if (customInstructionSelect) {
-            customInstructionSelect.addEventListener('change', () => {
-                this.handlePromptOptionChange();
-            });
-        }
-
         // Custom instructions refresh button
         const refreshCustomInstructionsBtn = DomHelpers.getElement('refreshCustomInstructionsBtn');
         if (refreshCustomInstructionsBtn) {
@@ -126,11 +112,17 @@ export const FormManager = {
             });
         }
 
-        // Custom instructions open folder button
-        const openCustomInstructionsFolderBtn = DomHelpers.getElement('openCustomInstructionsFolderBtn');
-        if (openCustomInstructionsFolderBtn) {
-            openCustomInstructionsFolderBtn.addEventListener('click', () => {
-                this.openCustomInstructionsFolder();
+        // Custom instructions manage button — jumps to the Styles tab, which owns
+        // the Custom_Instructions CRUD flows. Mirrors #glossaryManageBtn, which
+        // does the same for the Glossaries tab (glossary/glossary-dropdown.js).
+        const customInstructionsManageBtn = DomHelpers.getElement('customInstructionsManageBtn');
+        if (customInstructionsManageBtn) {
+            customInstructionsManageBtn.addEventListener('click', () => {
+                // Global rather than imported, like the template's tab
+                // buttons: switchTopTab lives in ui/tab-router.js.
+                if (typeof window.switchTopTab === 'function') {
+                    window.switchTopTab('styles');
+                }
             });
         }
 
@@ -235,22 +227,6 @@ export const FormManager = {
     },
 
     /**
-     * Toggle prompt options panel
-     */
-    togglePromptOptions() {
-        const section = DomHelpers.getElement('promptOptionsSection');
-        const icon = DomHelpers.getElement('promptOptionsIcon');
-
-        if (!section || !icon) return;
-
-        const isHidden = section.classList.toggle('hidden');
-        icon.style.transform = isHidden ? 'rotate(0deg)' : 'rotate(180deg)';
-
-        // Update state
-        StateManager.setState('ui.isPromptOptionsOpen', !isHidden);
-    },
-
-    /**
      * Toggle activity log panel
      */
     toggleActivityLog() {
@@ -264,36 +240,6 @@ export const FormManager = {
 
         // Update state
         StateManager.setState('ui.isActivityLogOpen', !isHidden);
-    },
-
-    /**
-     * Handle prompt option checkbox change - keep section open if any option is active
-     */
-    handlePromptOptionChange() {
-        const textCleanup = DomHelpers.getElement('textCleanup');
-        const refineTranslation = DomHelpers.getElement('refineTranslation');
-        const bilingualMode = DomHelpers.getElement('bilingualMode');
-        const customInstructionSelect = DomHelpers.getElement('customInstructionSelect');
-
-        const anyActive = (
-            textCleanup?.checked ||
-            refineTranslation?.checked ||
-            bilingualMode?.checked ||
-            (customInstructionSelect?.value && customInstructionSelect.value !== '')
-        );
-
-        if (anyActive) {
-            const section = DomHelpers.getElement('promptOptionsSection');
-            const icon = DomHelpers.getElement('promptOptionsIcon');
-
-            if (section && section.classList.contains('hidden')) {
-                section.classList.remove('hidden');
-                if (icon) {
-                    icon.style.transform = 'rotate(180deg)';
-                }
-                StateManager.setState('ui.isPromptOptionsOpen', true);
-            }
-        }
     },
 
     /**
@@ -315,67 +261,6 @@ export const FormManager = {
         window.dispatchEvent(new CustomEvent('ttsChanged', { detail: { enabled: isChecked } }));
     },
 
-    /**
-     * Detect browser language and map to full language name
-     * @returns {string} Full language name (e.g., "French", "English")
-     */
-    detectBrowserLanguage() {
-        // Get browser language (e.g., "fr-FR", "en-US", "zh-CN")
-        const browserLang = navigator.language || navigator.userLanguage || 'en';
-        const langCode = browserLang.split('-')[0].toLowerCase();
-
-        // Map language codes to full names used in the UI
-        const languageMap = {
-            'en': 'English',
-            'zh': 'Chinese',
-            'es': 'Spanish',
-            'fr': 'French',
-            'de': 'German',
-            'ja': 'Japanese',
-            'ko': 'Korean',
-            'pt': 'Portuguese',
-            'ru': 'Russian',
-            'ar': 'Arabic',
-            'it': 'Italian',
-            'nl': 'Dutch',
-            'pl': 'Polish',
-            'sv': 'Swedish',
-            'no': 'Norwegian',
-            'da': 'Danish',
-            'fi': 'Finnish',
-            'el': 'Greek',
-            'hu': 'Hungarian',
-            'cs': 'Czech',
-            'sk': 'Slovak',
-            'ro': 'Romanian',
-            'bg': 'Bulgarian',
-            'hr': 'Croatian',
-            'sr': 'Serbian',
-            'uk': 'Ukrainian',
-            'ca': 'Catalan',
-            'hi': 'Hindi',
-            'bn': 'Bengali',
-            'ur': 'Urdu',
-            'pa': 'Punjabi',
-            'ta': 'Tamil',
-            'te': 'Telugu',
-            'mr': 'Marathi',
-            'gu': 'Gujarati',
-            'vi': 'Vietnamese',
-            'th': 'Thai',
-            'id': 'Indonesian',
-            'ms': 'Malay',
-            'tl': 'Tagalog',
-            'my': 'Burmese',
-            'fa': 'Persian',
-            'tr': 'Turkish',
-            'he': 'Hebrew',
-            'sw': 'Swahili',
-            'am': 'Amharic'
-        };
-
-        return languageMap[langCode] || 'English'; // Default to English if not found
-    },
 
     /**
      * Load default configuration from server
@@ -439,14 +324,90 @@ export const FormManager = {
             if (config.output_filename_pattern) {
                 DomHelpers.setValue('outputFilenamePattern', config.output_filename_pattern);
             }
+
+            // Disable auto-pause on rate limit (runtime behavior default)
+            if (typeof config.disable_auto_pause === 'boolean') {
+                const disableAutoPauseCheckbox = DomHelpers.getElement('disableAutoPause');
+                if (disableAutoPauseCheckbox) {
+                    disableAutoPauseCheckbox.checked = config.disable_auto_pause;
+                }
+            }
+
+            // Reasoning effort (advanced, opt-in; unknown values fall back to Off)
+            if (typeof config.reasoning_effort === 'string') {
+                const reasoningSelect = DomHelpers.getElement('reasoningEffort');
+                if (reasoningSelect) {
+                    reasoningSelect.value = ['low', 'medium', 'high'].includes(config.reasoning_effort)
+                        ? config.reasoning_effort : '';
+                }
+            }
+
+            // Failure report default (issue #232)
+            if (typeof config.write_failure_report === 'boolean') {
+                const failureReportCheckbox = DomHelpers.getElement('failureReport');
+                if (failureReportCheckbox) {
+                    failureReportCheckbox.checked = config.write_failure_report;
+                }
+            }
+
+            // Parallel requests default (seeds the input; per-job request overrides it)
+            if (config.parallel_translations) {
+                const parallelWorkersInput = DomHelpers.getElement('parallelWorkers');
+                if (parallelWorkersInput) {
+                    parallelWorkersInput.value = String(config.parallel_translations);
+                }
+                if (config.max_parallel_translations) {
+                    const pwEl = DomHelpers.getElement('parallelWorkers');
+                    if (pwEl) pwEl.max = String(config.max_parallel_translations);
+                }
+            }
+
+            // Chunker budget (seeds the input; saved back to .env on Save)
+            if (config.max_tokens_per_chunk) {
+                const maxTokensInput = DomHelpers.getElement('maxTokensPerChunk');
+                if (maxTokensInput) {
+                    maxTokensInput.value = String(config.max_tokens_per_chunk);
+                }
+            }
+
+            // Webhook notifications — populate fields from .env
+            if ('notify_webhook_url' in config) {
+                DomHelpers.setValue('notifyWebhookUrl', config.notify_webhook_url || '');
+            }
+            if (config.notify_webhook_method) {
+                DomHelpers.setValue('notifyWebhookMethod', config.notify_webhook_method);
+            }
+            if ('notify_webhook_headers' in config) {
+                DomHelpers.setValue('notifyWebhookHeaders', config.notify_webhook_headers || '');
+            }
+            if ('notify_webhook_payload' in config) {
+                DomHelpers.setValue('notifyWebhookPayload', config.notify_webhook_payload || '');
+            }
+            const setCheckbox = (id, value) => {
+                if (typeof value === 'boolean') {
+                    const cb = DomHelpers.getElement(id);
+                    if (cb) cb.checked = value;
+                }
+            };
+            setCheckbox('notifyOnSuccess', config.notify_on_success);
+            setCheckbox('notifyOnFailure', config.notify_on_failure);
+            setCheckbox('notifyOnInterruption', config.notify_on_interruption);
+            if (typeof config.notify_timeout_seconds === 'number') {
+                DomHelpers.setValue('notifyTimeoutSeconds', String(config.notify_timeout_seconds));
+            }
+            const notifyBadge = DomHelpers.getElement('notifyStatusBadge');
+            if (notifyBadge) {
+                notifyBadge.style.display = config.notify_configured ? 'inline-block' : 'none';
+            }
+
             // Handle API keys - show indicator if configured in .env, otherwise keep placeholder
-            ApiKeyUtils.setupField('geminiApiKey', config.gemini_api_key_configured, config.gemini_api_key);
-            ApiKeyUtils.setupField('openaiApiKey', config.openai_api_key_configured, config.openai_api_key);
-            ApiKeyUtils.setupField('openrouterApiKey', config.openrouter_api_key_configured, config.openrouter_api_key);
-            ApiKeyUtils.setupField('mistralApiKey', config.mistral_api_key_configured, config.mistral_api_key);
-            ApiKeyUtils.setupField('deepseekApiKey', config.deepseek_api_key_configured, config.deepseek_api_key);
-            ApiKeyUtils.setupField('poeApiKey', config.poe_api_key_configured, config.poe_api_key);
-            ApiKeyUtils.setupField('nimApiKey', config.nim_api_key_configured, config.nim_api_key);
+            ApiKeyUtils.setupField('geminiApiKey', config.gemini_api_key_configured, config.gemini_api_key, config.gemini_api_key_count);
+            ApiKeyUtils.setupField('openaiApiKey', config.openai_api_key_configured, config.openai_api_key, config.openai_api_key_count);
+            ApiKeyUtils.setupField('openrouterApiKey', config.openrouter_api_key_configured, config.openrouter_api_key, config.openrouter_api_key_count);
+            ApiKeyUtils.setupField('mistralApiKey', config.mistral_api_key_configured, config.mistral_api_key, config.mistral_api_key_count);
+            ApiKeyUtils.setupField('deepseekApiKey', config.deepseek_api_key_configured, config.deepseek_api_key, config.deepseek_api_key_count);
+            ApiKeyUtils.setupField('poeApiKey', config.poe_api_key_configured, config.poe_api_key, config.poe_api_key_count);
+            ApiKeyUtils.setupField('nimApiKey', config.nim_api_key_configured, config.nim_api_key, config.nim_api_key_count);
 
             // After loading defaults, dispatch event to notify other modules
             console.log('[FormManager] Default config loaded, dispatching event');
@@ -454,7 +415,7 @@ export const FormManager = {
 
         } catch (error) {
             console.error('[FormManager] Failed to load default configuration:', error);
-            MessageLogger.showMessage('Failed to load default configuration', 'warning');
+            MessageLogger.showMessage(t('settings:default_config_load_failed'), 'warning');
             // Still dispatch event even on error so other modules aren't blocked
             console.log('[FormManager] Dispatching defaultConfigLoaded event despite error');
             window.dispatchEvent(new CustomEvent('defaultConfigLoaded'));
@@ -480,7 +441,8 @@ export const FormManager = {
             const currentValue = select.value;
 
             // Reset dropdown to default
-            select.innerHTML = '<option value="">None</option>';
+            select.innerHTML = `<option value="" data-i18n="settings:select_none">${t('settings:select_none')}</option>` +
+                `<option value="__auto__" data-i18n="settings:style_auto_option">${t('settings:style_auto_option')}</option>`;
 
             // Populate dropdown with available files
             if (data.files && data.files.length > 0) {
@@ -515,28 +477,14 @@ export const FormManager = {
 
             // Dispatch event to notify that custom instructions are loaded
             // This allows SettingsManager to restore the saved value
+            window.__customInstructionsLoaded = true;
             window.dispatchEvent(new CustomEvent('customInstructionsLoaded'));
         } catch (error) {
             console.error('[CustomInstructions] Error loading custom instructions:', error);
             // Graceful degradation - dropdown will only show "None" option
             // Still dispatch event even on error
+            window.__customInstructionsLoaded = true;
             window.dispatchEvent(new CustomEvent('customInstructionsLoaded'));
-        }
-    },
-
-    /**
-     * Open the Custom_Instructions folder in the system file explorer
-     */
-    async openCustomInstructionsFolder() {
-        try {
-            const response = await ApiClient.openCustomInstructionsFolder();
-            if (!response.success) {
-                console.error('[CustomInstructions] Failed to open folder:', response.error);
-                MessageLogger.addLog('Failed to open Custom_Instructions folder');
-            }
-        } catch (error) {
-            console.error('[CustomInstructions] Error opening folder:', error);
-            MessageLogger.addLog('Failed to open Custom_Instructions folder');
         }
     },
 
@@ -551,7 +499,7 @@ export const FormManager = {
 
         // First, interrupt current translation if active
         if (currentJob && currentJob.translationId && isBatchActive) {
-            MessageLogger.addLog("🛑 Interrupting current translation before clearing files...");
+            MessageLogger.addLog(t('translation:interrupt_before_clear_log'));
             try {
                 await ApiClient.interruptTranslation(currentJob.translationId);
             } catch {
@@ -581,7 +529,7 @@ export const FormManager = {
         DomHelpers.hide('progressSection');
 
         // Reset buttons
-        DomHelpers.setText('translateBtn', '▶️ Start Translation Batch');
+        DomHelpers.setText('translateBtn', t('translation:start_batch_with_icon'));
         DomHelpers.setDisabled('translateBtn', true);
         DomHelpers.hide('interruptBtn');
         DomHelpers.setDisabled('interruptBtn', false);
@@ -601,20 +549,20 @@ export const FormManager = {
 
         // Delete uploaded files from server
         if (uploadedFilePaths.length > 0) {
-            MessageLogger.addLog(`🗑️ Deleting ${uploadedFilePaths.length} uploaded file(s) from server...`);
+            MessageLogger.addLog(t('translation:delete_uploaded_log', { count: uploadedFilePaths.length }));
             try {
                 const result = await ApiClient.clearUploads(uploadedFilePaths);
 
-                MessageLogger.addLog(`✅ Successfully deleted ${result.total_deleted} uploaded file(s).`);
+                MessageLogger.addLog(t('translation:delete_uploaded_success_log', { count: result.total_deleted }));
                 if (result.failed && result.failed.length > 0) {
-                    MessageLogger.addLog(`⚠️ Failed to delete ${result.failed.length} file(s).`);
+                    MessageLogger.addLog(t('translation:delete_uploaded_failed_log', { count: result.failed.length }));
                 }
             } catch {
-                MessageLogger.addLog("⚠️ Error occurred while deleting uploaded files.");
+                MessageLogger.addLog(t('translation:delete_uploaded_error_log'));
             }
         }
 
-        MessageLogger.addLog("Form and file list reset.");
+        MessageLogger.addLog(t('translation:form_reset_log'));
 
         // Trigger UI update
         window.dispatchEvent(new CustomEvent('formReset'));
@@ -632,100 +580,4 @@ export const FormManager = {
         DomHelpers.setText(progressBar, Math.round(percent) + '%');
     },
 
-    /**
-     * Get form configuration for translation
-     * @returns {Object} Translation configuration object
-     */
-    getTranslationConfig() {
-        // Get source language
-        let sourceLanguageVal = DomHelpers.getValue('sourceLang');
-        if (sourceLanguageVal === 'Other') {
-            sourceLanguageVal = DomHelpers.getValue('customSourceLang').trim();
-        }
-
-        // Get target language
-        let targetLanguageVal = DomHelpers.getValue('targetLang');
-        if (targetLanguageVal === 'Other') {
-            targetLanguageVal = DomHelpers.getValue('customTargetLang').trim();
-        }
-
-        // Get provider and model
-        const provider = DomHelpers.getValue('llmProvider');
-        const model = DomHelpers.getValue('model');
-
-        // Get API endpoint based on provider
-        let apiEndpoint;
-        if (provider === 'openai') {
-            apiEndpoint = DomHelpers.getValue('openaiEndpoint');
-        } else {
-            apiEndpoint = DomHelpers.getValue('apiEndpoint');
-        }
-
-        // Get API keys - use helper to handle .env configured keys
-        const geminiApiKey = provider === 'gemini' ? ApiKeyUtils.getValue('geminiApiKey') : '';
-        const openaiApiKey = provider === 'openai' ? ApiKeyUtils.getValue('openaiApiKey') : '';
-        const openrouterApiKey = provider === 'openrouter' ? ApiKeyUtils.getValue('openrouterApiKey') : '';
-
-        // Get TTS configuration
-        const ttsEnabled = DomHelpers.getElement('ttsEnabled')?.checked || false;
-
-        return {
-            source_language: sourceLanguageVal,
-            target_language: targetLanguageVal,
-            model: model,
-            llm_api_endpoint: apiEndpoint,
-            llm_provider: provider,
-            gemini_api_key: geminiApiKey,
-            openai_api_key: openaiApiKey,
-            openrouter_api_key: openrouterApiKey,
-            // Prompt options (optional system prompt instructions)
-            // Technical content protection is always enabled
-            prompt_options: {
-                preserve_technical_content: true,
-                text_cleanup: DomHelpers.getElement('textCleanup')?.checked || false,
-                refine: DomHelpers.getElement('refineTranslation')?.checked || false,
-                custom_instruction_file: DomHelpers.getValue('customInstructionSelect') || ''
-            },
-            // Bilingual output (original + translation interleaved)
-            bilingual_output: DomHelpers.getElement('bilingualMode')?.checked || false,
-            // TTS configuration
-            tts_enabled: ttsEnabled,
-            tts_voice: ttsEnabled ? (DomHelpers.getValue('ttsVoice') || '') : '',
-            tts_rate: ttsEnabled ? (DomHelpers.getValue('ttsRate') || '+0%') : '+0%',
-            tts_format: ttsEnabled ? (DomHelpers.getValue('ttsFormat') || 'opus') : 'opus',
-            tts_bitrate: ttsEnabled ? (DomHelpers.getValue('ttsBitrate') || '64k') : '64k'
-        };
-    },
-
-    /**
-     * Validate form configuration
-     * @returns {Object} { valid: boolean, message: string }
-     */
-    validateConfig() {
-        const config = this.getTranslationConfig();
-
-        if (!config.source_language) {
-            return { valid: false, message: 'Please specify the source language.' };
-        }
-
-        if (!config.target_language) {
-            return { valid: false, message: 'Please specify the target language.' };
-        }
-
-        if (!config.model) {
-            return { valid: false, message: 'Please select an LLM model.' };
-        }
-
-        if (!config.llm_api_endpoint) {
-            return { valid: false, message: 'API endpoint cannot be empty.' };
-        }
-
-        // Validate API keys for cloud providers using shared utility
-        const apiKeyValidation = ApiKeyUtils.validateForProvider(config.llm_provider, config.llm_api_endpoint);
-        if (!apiKeyValidation.valid) {
-            return apiKeyValidation;
-        }
-
-        return { valid: true, message: '' };
-    }
 };

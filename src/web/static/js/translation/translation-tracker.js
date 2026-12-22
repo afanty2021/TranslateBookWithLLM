@@ -10,14 +10,39 @@ import { ApiClient } from '../core/api-client.js';
 import { MessageLogger } from '../ui/message-logger.js';
 import { DomHelpers } from '../ui/dom-helpers.js';
 import { StatusManager } from '../utils/status-manager.js';
-import { FileUpload } from '../files/file-upload.js';
+import { FileUpload, getFileStatusLabel } from '../files/file-upload.js';
 import { ProgressManager } from './progress-manager.js';
+import { renderTranslationTitle } from './progress-title.js';
 import { LifecycleManager } from '../utils/lifecycle-manager.js';
+import { t } from '../i18n/i18n.js';
+import { renderCompletionCard as renderCompletionCardView } from './completion-card.js';
 
 // Storage configuration with versioning
 const STORAGE_VERSION = 1;
 const STORAGE_KEY_PREFIX = 'tbl_translation_state';
 const TRANSLATION_STATE_STORAGE_KEY = `${STORAGE_KEY_PREFIX}_v${STORAGE_VERSION}`;
+
+// Statuses that end a job server-side. Only these can reset the UI to idle.
+const TERMINAL_STATUSES = new Set(['completed', 'partial', 'error', 'interrupted', 'rate_limited']);
+// Statuses of a job that is still being worked on server-side.
+const ACTIVE_STATUSES = new Set(['running', 'queued']);
+const MAX_OWNED_JOB_IDS = 50;
+
+// Debounce timer for discovering a job started on another device (issue #271).
+let foreignDiscoveryTimer = null;
+const FOREIGN_DISCOVERY_DELAY_MS = 1000;
+
+/**
+ * Last segment of a path, split on both `/` and `\` so a Windows path
+ * matches as well as a POSIX one.
+ * @param {string|null|undefined} path
+ * @returns {string} Basename, or '' when there is no path
+ */
+function basenameOf(path) {
+    if (typeof path !== 'string' || !path) return '';
+    const parts = path.split(/[\\/]/);
+    return parts[parts.length - 1] || '';
+}
 
 /**
  * Validate translation state structure
@@ -81,7 +106,7 @@ export const TranslationTracker = {
             }
         } catch (error) {
             console.error('Failed to initialize translation state:', error);
-            MessageLogger.addLog('⚠️ Could not fully restore previous session state');
+            MessageLogger.addLog(t('translation:session_init_failed'));
 
             // Fallback: restore from localStorage anyway
             this.restoreTranslationStateSync();
@@ -138,7 +163,7 @@ export const TranslationTracker = {
             const savedState = JSON.parse(stored);
 
             if (!validateTranslationState(savedState)) {
-                MessageLogger.addLog('⚠️ Previous session state was corrupted, starting fresh');
+                MessageLogger.addLog(t('translation:session_corrupted_log'));
                 this.initializeDefaultTranslationState();
                 this.clearTranslationState();
                 return;
@@ -155,6 +180,7 @@ export const TranslationTracker = {
                 StateManager.setState('translation.isBatchActive', savedState.isBatchActive);
                 StateManager.setState('translation.activeJobs', savedState.activeJobs || []);
                 StateManager.setState('translation.hasActive', savedState.hasActive || false);
+                StateManager.setState('translation.ownedJobIds', savedState.ownedJobIds || []);
 
                 DomHelpers.show('progressSection');
                 DomHelpers.show('interruptBtn');
@@ -162,16 +188,16 @@ export const TranslationTracker = {
                 const translateBtn = DomHelpers.getElement('translateBtn');
                 if (translateBtn) {
                     translateBtn.disabled = true;
-                    translateBtn.innerHTML = '⏳ Batch in Progress...';
+                    translateBtn.innerHTML = t('translation:batch_in_progress');
                 }
 
-                MessageLogger.addLog('🔄 Restored previous translation session');
+                MessageLogger.addLog(t('translation:session_restored_log'));
             } else {
                 this.initializeDefaultTranslationState();
             }
         } catch (error) {
             console.error('Failed to restore translation state from localStorage:', error);
-            MessageLogger.addLog('⚠️ Could not restore previous session, starting fresh');
+            MessageLogger.addLog(t('translation:session_could_not_restore'));
             this.initializeDefaultTranslationState();
         }
     },
@@ -189,13 +215,11 @@ export const TranslationTracker = {
                 try {
                     const serverState = await ApiClient.getTranslationStatus(currentJob.translationId);
 
-                    if (serverState.status === 'completed' ||
-                        serverState.status === 'error' ||
-                        serverState.status === 'interrupted') {
+                    if (TERMINAL_STATUSES.has(serverState.status)) {
 
-                        MessageLogger.addLog(`🔄 Syncing state: translation ${serverState.status} on server`);
+                        MessageLogger.addLog(t('translation:session_sync_log', { status: serverState.status }));
                         this.resetUIToIdle();
-                    } else if (serverState.status === 'running' || serverState.status === 'queued') {
+                    } else if (ACTIVE_STATUSES.has(serverState.status)) {
                         // Calculate progress from stats if available
                         if (serverState.stats) {
                             this.updateStats(currentJob.fileRef.fileType, serverState.stats);
@@ -203,7 +227,7 @@ export const TranslationTracker = {
                     }
                 } catch (error) {
                     if (error.status === 404) {
-                        MessageLogger.addLog('⚠️ Translation job no longer exists, resetting');
+                        MessageLogger.addLog(t('translation:session_job_missing_log'));
                         this.resetUIToIdle();
                     }
                 }
@@ -224,6 +248,7 @@ export const TranslationTracker = {
         StateManager.setState('translation.isBatchActive', false);
         StateManager.setState('translation.activeJobs', []);
         StateManager.setState('translation.hasActive', false);
+        StateManager.setState('translation.ownedJobIds', []);
     },
 
     /**
@@ -253,6 +278,7 @@ export const TranslationTracker = {
                 isBatchActive: StateManager.getState('translation.isBatchActive'),
                 activeJobs: StateManager.getState('translation.activeJobs'),
                 hasActive: StateManager.getState('translation.hasActive'),
+                ownedJobIds: StateManager.getState('translation.ownedJobIds') || [],
                 timestamp: Date.now()
             };
 
@@ -262,9 +288,9 @@ export const TranslationTracker = {
 
             // Check if it's a quota exceeded error
             if (error.name === 'QuotaExceededError') {
-                MessageLogger.addLog('⚠️ Browser storage full, could not save translation state');
+                MessageLogger.addLog(t('translation:session_state_save_quota'));
             } else {
-                MessageLogger.addLog('⚠️ Failed to save translation state');
+                MessageLogger.addLog(t('translation:session_state_save_failed'));
             }
         }
     },
@@ -287,81 +313,281 @@ export const TranslationTracker = {
     },
 
     /**
-     * Restore active translation state if there's one running on the server
+     * Record a translation id as owned by this tab. Idempotent. FIFO-capped at
+     * MAX_OWNED_JOB_IDS so a long-lived tab cannot grow the persisted state
+     * without bound.
+     * @param {string} translationId
+     */
+    registerOwnedJob(translationId) {
+        if (!translationId) return;
+
+        const owned = StateManager.getState('translation.ownedJobIds') || [];
+        if (owned.includes(translationId)) return;
+
+        const next = [...owned, translationId];
+        while (next.length > MAX_OWNED_JOB_IDS) {
+            next.shift();
+        }
+
+        StateManager.setState('translation.ownedJobIds', next);
+    },
+
+    /**
+     * @param {string} translationId
+     * @returns {boolean} true only if registerOwnedJob was called for this id
+     *   (in this tab, or in a previous session restored from localStorage).
+     */
+    ownsJob(translationId) {
+        if (!translationId) return false;
+        const owned = StateManager.getState('translation.ownedJobIds') || [];
+        return owned.includes(translationId);
+    },
+
+    /**
+     * Build the stats payload ProgressManager expects from a record of
+     * `/api/translations` (a job summary, not a full stats object).
+     * @param {Object} job - Active-job record from ApiClient.getActiveTranslations()
+     * @returns {Object|null} Stats object, or null when the job has not
+     *   reported a chunk total yet (nothing meaningful to display).
+     */
+    _buildStatsFromActiveJob(job) {
+        if (!job || !(job.total_chunks > 0)) return null;
+        return {
+            total_chunks: job.total_chunks,
+            completed_chunks: job.completed_chunks || 0,
+            failed_chunks: job.failed_chunks || 0,
+            elapsed_time: job.elapsed_time,
+            progress_percent: job.progress_percent,
+            current_phase: job.current_phase,
+            enable_refinement: job.enable_refinement || false
+        };
+    },
+
+    /**
+     * Push an active-job record into the progress panel: stats (when the job
+     * has a chunk total) and the last translated segment preview.
+     * @param {string} fileType - File type of the job ('txt', 'epub', ...)
+     * @param {Object} job - Active-job record from ApiClient.getActiveTranslations()
+     */
+    _applyActiveJobSnapshot(fileType, job) {
+        const stats = this._buildStatsFromActiveJob(job);
+        if (stats) {
+            this.updateStats(fileType, stats);
+        }
+        if (job.last_translation) {
+            MessageLogger.updateTranslationPreview(job.last_translation);
+        }
+    },
+
+    /**
+     * Restore active translation state if there's one running on the server.
+     *
+     * Only ONE job is restored, on purpose. BatchController runs a batch
+     * strictly one job at a time through the single `translation.currentJob`
+     * slot, so at most one active job belongs to this tab's batch; any other
+     * active job was started elsewhere (another tab or device). The rest of
+     * the batch needs no restoring here: the files still waiting are persisted
+     * by FileUpload as 'Queued' entries of `files.toProcess`, and when the
+     * restored job reports a terminal status, finishCurrentFileTranslation
+     * dispatches `processNextFile`, which makes BatchController pick the next
+     * 'Queued' file.
+     *
+     * Closing or reloading the page does not interrupt the running job: it
+     * keeps going on the server and is restored here on the next load.
+     *
+     * Limitation: a job that finished while the page was closed is not
+     * followed by the next file (reconcileStateWithServer resets to idle), so
+     * a new job is never started on page load without a user action; the
+     * remaining files stay queued until the user restarts the batch.
      */
     async restoreActiveTranslation() {
         try {
             const response = await ApiClient.getActiveTranslations();
             const activeJobs = (response.translations || []).filter(
-                t => t.status === 'running' || t.status === 'queued'
+                job => ACTIVE_STATUSES.has(job.status)
             );
 
             if (activeJobs.length === 0) return;
 
-            // Find matching file in our queue
             const filesToProcess = StateManager.getState('files.toProcess') || [];
+            const persistedJob = StateManager.getState('translation.currentJob');
 
-            for (const job of activeJobs) {
-                let matchingFile = filesToProcess.find(f =>
-                    f.translationId === job.translation_id ||
-                    f.filePath === job.input_file ||
-                    f.name === job.input_file?.split('/').pop()
-                );
+            // Prefer the job this tab persisted, then any job it owns, and only
+            // then the server's order (most recent first). Without this, a job
+            // started on another device could be restored in place of ours.
+            const rank = (job) => {
+                if (persistedJob && job.translation_id === persistedJob.translationId) return 0;
+                if (this.ownsJob(job.translation_id)) return 1;
+                return 2;
+            };
+            const candidates = [...activeJobs].sort((a, b) => rank(a) - rank(b));
+
+            for (const job of candidates) {
+                // `input_filename` is what /api/translations returns (a display
+                // basename); `input_file` is kept for older payloads. Either
+                // may carry a Windows path, hence basenameOf.
+                const jobFileName = basenameOf(job.input_filename || job.input_file);
+
+                let matchingFile = filesToProcess.find(f => f.translationId === job.translation_id);
+                let inQueue = !!matchingFile;
+
+                // The submitted file is removed from files.toProcess, so the
+                // persisted fileRef (thumbnail, languages, operation) is usually
+                // the best description of the job this tab was running.
+                if (!matchingFile && persistedJob?.fileRef
+                    && persistedJob.translationId === job.translation_id) {
+                    matchingFile = persistedJob.fileRef;
+                }
+
+                if (!matchingFile && jobFileName) {
+                    matchingFile = filesToProcess.find(f =>
+                        (job.input_file && f.filePath === job.input_file) ||
+                        f.name === jobFileName
+                    );
+                    inQueue = !!matchingFile;
+                }
 
                 // If no matching file found, create a virtual file reference from server data
                 // This allows restoration after browser refresh even if filesToProcess is empty
                 if (!matchingFile && job.input_filename) {
+                    const fileType = job.file_type || 'txt';
                     matchingFile = {
-                        name: job.input_filename,
+                        name: jobFileName || job.input_filename,
                         translationId: job.translation_id,
                         status: 'Processing',
-                        type: job.file_type || 'txt',
+                        // `fileType` is what every renderer reads; `type` is
+                        // kept for backward compatibility.
+                        fileType,
+                        type: fileType,
                         isVirtual: true
                     };
                 }
 
-                if (matchingFile) {
-                    StateManager.setState('translation.currentJob', {
-                        fileRef: matchingFile,
-                        translationId: job.translation_id
-                    });
-                    StateManager.setState('translation.isBatchActive', true);
+                if (!matchingFile) continue;
 
-                    DomHelpers.show('progressSection');
-                    this.updateTranslationTitle(matchingFile);
+                StateManager.setState('translation.currentJob', {
+                    fileRef: matchingFile,
+                    translationId: job.translation_id
+                });
+                this.registerOwnedJob(job.translation_id);
+                StateManager.setState('translation.isBatchActive', true);
 
-                    // Calculate progress from stats (job contains total_chunks, completed_chunks, etc.)
-                    if (job.total_chunks > 0) {
-                        const stats = {
-                            total_chunks: job.total_chunks,
-                            completed_chunks: job.completed_chunks || 0,
-                            failed_chunks: job.failed_chunks || 0,
-                            elapsed_time: job.elapsed_time
-                        };
-                        this.updateStats(matchingFile.fileType, stats);
-                    }
+                DomHelpers.show('progressSection');
+                this.updateTranslationTitle(matchingFile);
 
-                    if (job.last_translation) {
-                        MessageLogger.updateTranslationPreview(job.last_translation);
-                    }
+                this._applyActiveJobSnapshot(matchingFile.fileType, job);
 
-                    const translateBtn = DomHelpers.getElement('translateBtn');
-                    if (translateBtn) {
-                        translateBtn.disabled = true;
-                        translateBtn.innerHTML = '⏳ Batch in Progress...';
-                    }
-                    DomHelpers.show('interruptBtn');
-
-                    if (!matchingFile.isVirtual) {
-                        this.updateFileStatusInList(matchingFile.name, 'Processing', job.translation_id);
-                    }
-
-                    break;
+                const translateBtn = DomHelpers.getElement('translateBtn');
+                if (translateBtn) {
+                    translateBtn.disabled = true;
+                    translateBtn.innerHTML = t('translation:batch_in_progress');
                 }
+                DomHelpers.show('interruptBtn');
+
+                if (inQueue && !matchingFile.isVirtual) {
+                    this.updateFileStatusInList(matchingFile.name, 'Processing', job.translation_id);
+                }
+
+                // One job only: see the method comment.
+                return;
             }
         } catch (error) {
             console.warn('Failed to restore active translation:', error);
         }
+    },
+
+    /**
+     * Re-synchronize the current job with the server after a WebSocket
+     * reconnect, since any update emitted while the socket was down is lost.
+     *
+     * - Still running/queued: refresh the stats and preview from the active
+     *   list, exactly as restoreActiveTranslation does.
+     * - Gone from the active list: read its final status and, if terminal,
+     *   replay it through handleTranslationUpdate (completion card, queue
+     *   advance, ...).
+     * - Unknown to the server (404): reset the UI to idle.
+     *
+     * Never throws.
+     */
+    async resyncCurrentJob() {
+        try {
+            const currentJob = StateManager.getState('translation.currentJob');
+            const translationId = currentJob?.translationId;
+            if (!translationId) return;
+
+            // The awaits below can race a live update (or the user) changing
+            // the current job; only act if it is still the same one.
+            const isStillCurrent = () =>
+                StateManager.getState('translation.currentJob')?.translationId === translationId;
+
+            let activeRecord = null;
+            try {
+                const response = await ApiClient.getActiveTranslations();
+                activeRecord = (response.translations || [])
+                    .find(job => job.translation_id === translationId) || null;
+            } catch (error) {
+                console.warn('Resync: failed to list active translations:', error);
+            }
+
+            if (!isStillCurrent()) return;
+
+            if (activeRecord && ACTIVE_STATUSES.has(activeRecord.status)) {
+                this._applyActiveJobSnapshot(currentJob.fileRef?.fileType, activeRecord);
+                return;
+            }
+
+            let data;
+            try {
+                data = await ApiClient.getTranslationStatus(translationId);
+            } catch (error) {
+                if (error?.status === 404) {
+                    if (isStillCurrent()) this.resetUIToIdle();
+                } else {
+                    console.warn('Resync: failed to read translation status:', error);
+                }
+                return;
+            }
+
+            if (!data || !isStillCurrent()) return;
+
+            const status = data.status;
+            if (TERMINAL_STATUSES.has(status)) {
+                this.handleTranslationUpdate({
+                    translation_id: translationId,
+                    status,
+                    result: data.result_preview || `[${status}]`,
+                    error: data.error,
+                    stats: data.stats
+                });
+            } else if (ACTIVE_STATUSES.has(status) && data.stats) {
+                // Listed as inactive a moment ago but running now (or the
+                // list call failed): still refresh the counters we have.
+                this.updateStats(currentJob.fileRef?.fileType, data.stats);
+            }
+        } catch (error) {
+            console.warn('Failed to resync current job:', error);
+        }
+    },
+
+    /**
+     * Schedule a debounced discovery of a job started on another device.
+     * Only fires when this tab is genuinely idle, so it can never hijack
+     * a local batch (issue #271).
+     * @param {string} translationId
+     */
+    _scheduleForeignJobDiscovery(translationId) {
+        if (!this.isInitialized()) return;
+        if (StateManager.getState('translation.currentJob')) return;
+        if (StateManager.getState('translation.isBatchActive')) return;
+        if (this.ownsJob(translationId)) return;
+
+        if (foreignDiscoveryTimer) return;
+
+        foreignDiscoveryTimer = setTimeout(async () => {
+            foreignDiscoveryTimer = null;
+            if (StateManager.getState('translation.currentJob')) return;
+            await this.restoreActiveTranslation();
+        }, FOREIGN_DISCOVERY_DELAY_MS);
     },
 
     setupEventListeners() {
@@ -381,6 +607,10 @@ export const TranslationTracker = {
         StateManager.subscribe('translation.activeJobs', () => {
             this.saveTranslationState();
         });
+
+        StateManager.subscribe('translation.ownedJobIds', () => {
+            this.saveTranslationState();
+        });
     },
 
     /**
@@ -391,10 +621,21 @@ export const TranslationTracker = {
         const currentJob = StateManager.getState('translation.currentJob');
 
         if (!currentJob || data.translation_id !== currentJob.translationId) {
-            if (data.translation_id && !currentJob) {
-                if (data.status === 'completed' || data.status === 'error' || data.status === 'interrupted') {
-                    this.resetUIToIdle();
-                }
+            // A terminal event with no current job is only ours to act on if this tab
+            // started the job. Without this check, a straggler from a previous file
+            // (currentJob is nulled before the queue advances) or an event for another
+            // tab's job wipes the batch UI mid-run. Issue #225.
+            if (!currentJob && data.translation_id
+                && TERMINAL_STATUSES.has(data.status)
+                && this.ownsJob(data.translation_id)) {
+                this.resetUIToIdle();
+            }
+
+            // A non-terminal event for a job we don't know about and don't own is a
+            // candidate for a job started on another device. Debounce a discovery
+            // attempt rather than acting immediately (issue #271).
+            if (!currentJob && data.translation_id && !TERMINAL_STATUSES.has(data.status)) {
+                this._scheduleForeignJobDiscovery(data.translation_id);
             }
             return;
         }
@@ -411,31 +652,57 @@ export const TranslationTracker = {
             this.updateStats(currentFile.fileType, data.stats);
         }
 
-        if (data.log_entry && data.log_entry.type === 'llm_response' &&
-            data.log_entry.data && data.log_entry.data.response) {
+        if (data.log_entry
+            && (data.log_entry.type === 'llm_response' || data.log_entry.type === 'refinement_response')
+            && data.log_entry.data && data.log_entry.data.response) {
             MessageLogger.updateTranslationPreview(data.log_entry.data.response);
         }
 
         if (data.status === 'completed') {
             MessageLogger.resetProgressTracking();
             this.finishCurrentFileTranslation(
-                `✅ ${currentFile.name}: Translation completed!`,
+                t('translation:translation_completed_msg', { name: currentFile.name }),
                 'success',
+                data
+            );
+            this.updateActiveTranslationsState();
+        } else if (data.status === 'partial') {
+            // Finished, but some units stayed failed after the automatic
+            // retries. The output file exists (best effort) and the job is
+            // resumable; the completion card explains and gives advice.
+            MessageLogger.resetProgressTracking();
+            this.finishCurrentFileTranslation(
+                t('translation:translation_partial_msg', { name: currentFile.name }),
+                'info',
                 data
             );
             this.updateActiveTranslationsState();
         } else if (data.status === 'interrupted') {
             MessageLogger.resetProgressTracking();
             this.finishCurrentFileTranslation(
-                `ℹ️ ${currentFile.name}: Translation interrupted.`,
+                t('translation:translation_interrupted_msg', { name: currentFile.name }),
+                'info',
+                data
+            );
+            this.updateActiveTranslationsState();
+        } else if (data.status === 'rate_limited') {
+            MessageLogger.resetProgressTracking();
+            this.finishCurrentFileTranslation(
+                t('translation:translation_rate_limited_msg', { name: currentFile.name }),
                 'info',
                 data
             );
             this.updateActiveTranslationsState();
         } else if (data.status === 'error') {
             MessageLogger.resetProgressTracking();
+            // `nothing_translated`: the run finished but no unit got a
+            // translation. The job keeps its checkpoint and shows up in the
+            // resumable list, which the localized message points to.
+            const errorMessage = data.error_code === 'nothing_translated'
+                ? t('translation:translation_nothing_translated_msg', { name: currentFile.name })
+                : t('translation:translation_error_msg', { name: currentFile.name, error: data.error || t('translation:translation_unknown_error') });
             this.finishCurrentFileTranslation(
-                `❌ ${currentFile.name}: Error - ${data.error || 'Unknown error.'}`,
+                errorMessage,
                 'error',
                 data
             );
@@ -447,7 +714,7 @@ export const TranslationTracker = {
             this.updateTranslationTitle(currentFile);
             this.resetOpenRouterCostDisplay();
 
-            MessageLogger.showMessage(`Translation in progress for ${currentFile.name}...`, 'info');
+            MessageLogger.showMessage(t('translation:translation_in_progress', { name: currentFile.name }), 'info');
             this.updateFileStatusInList(currentFile.name, 'Processing');
         }
     },
@@ -457,149 +724,7 @@ export const TranslationTracker = {
      * @param {Object} file - File object
      */
     updateTranslationTitle(file) {
-        const titleElement = DomHelpers.getElement('currentFileProgressTitle');
-        if (!titleElement) return;
-
-        // Clear existing content
-        titleElement.innerHTML = '';
-
-        // Create main container with vertical layout
-        const mainContainer = document.createElement('div');
-        mainContainer.style.display = 'flex';
-        mainContainer.style.flexDirection = 'column';
-        mainContainer.style.gap = '8px';
-
-        // Add "Translating" text
-        const translatingText = document.createElement('div');
-        translatingText.textContent = 'Translating';
-        translatingText.style.fontWeight = 'bold';
-        mainContainer.appendChild(translatingText);
-
-        // Create file info container (icon + filename)
-        const fileInfoContainer = document.createElement('div');
-        fileInfoContainer.style.display = 'flex';
-        fileInfoContainer.style.alignItems = 'center';
-        fileInfoContainer.style.gap = '8px';
-
-        // Icon/thumbnail container
-        const iconContainer = document.createElement('span');
-        iconContainer.style.display = 'inline-flex';
-        iconContainer.style.alignItems = 'center';
-        iconContainer.style.fontSize = '24px';
-
-        if (file.fileType === 'epub' && file.thumbnail) {
-            // Show thumbnail
-            const img = document.createElement('img');
-            img.src = `/api/thumbnails/${encodeURIComponent(file.thumbnail)}`;
-            img.alt = 'Cover';
-            img.style.width = '48px';
-            img.style.height = '72px';
-            img.style.objectFit = 'cover';
-            img.style.borderRadius = '3px';
-            img.style.boxShadow = '0 2px 4px rgba(0,0,0,0.2)';
-
-            // Fallback to generic SVG on error
-            img.onerror = () => {
-                iconContainer.innerHTML = this._createGenericEPUBIcon();
-            };
-
-            iconContainer.appendChild(img);
-        } else {
-            // Generic icons
-            iconContainer.innerHTML = this._getFileIcon(file.fileType);
-        }
-
-        fileInfoContainer.appendChild(iconContainer);
-
-        // File name (split name and extension)
-        const fileNameContainer = document.createElement('div');
-        fileNameContainer.style.display = 'flex';
-        fileNameContainer.style.flexDirection = 'column';
-        fileNameContainer.style.gap = '4px';
-
-        // Split filename and extension
-        const lastDotIndex = file.name.lastIndexOf('.');
-        const fileNameWithoutExt = lastDotIndex > 0 ? file.name.substring(0, lastDotIndex) : file.name;
-        const fileExt = lastDotIndex > 0 ? file.name.substring(lastDotIndex) : '';
-
-        // Create container for name + extension
-        const nameRow = document.createElement('div');
-        nameRow.style.display = 'flex';
-        nameRow.style.alignItems = 'baseline';
-        nameRow.style.gap = '2px';
-
-        // File name (bold and larger)
-        const fileNameSpan = document.createElement('span');
-        fileNameSpan.textContent = fileNameWithoutExt;
-        fileNameSpan.style.fontSize = '18px';
-        fileNameSpan.style.fontWeight = 'bold';
-        nameRow.appendChild(fileNameSpan);
-
-        // Extension (normal size)
-        if (fileExt) {
-            const extSpan = document.createElement('span');
-            extSpan.textContent = fileExt;
-            extSpan.style.fontSize = '14px';
-            extSpan.style.color = 'var(--text-muted-light)';
-            nameRow.appendChild(extSpan);
-        }
-
-        fileNameContainer.appendChild(nameRow);
-
-        // Language info (source → target)
-        if (file.sourceLanguage && file.targetLanguage) {
-            const langSpan = document.createElement('div');
-            langSpan.textContent = `${file.sourceLanguage} → ${file.targetLanguage}`;
-            langSpan.style.fontSize = '12px';
-            langSpan.style.color = 'var(--text-muted-light)';
-            langSpan.style.fontWeight = 'normal';
-            fileNameContainer.appendChild(langSpan);
-        }
-
-        fileInfoContainer.appendChild(fileNameContainer);
-
-        // Add file info to main container
-        mainContainer.appendChild(fileInfoContainer);
-
-        // Add main container to title element
-        titleElement.appendChild(mainContainer);
-    },
-
-    /**
-     * Get file icon based on file type
-     * @param {string} fileType - File type ('txt', 'epub', 'srt')
-     * @returns {string} HTML string for icon
-     */
-    _getFileIcon(fileType) {
-        if (fileType === 'epub') {
-            return this._createGenericEPUBIcon();
-        } else if (fileType === 'srt') {
-            return '🎬';
-        }
-        return '📄';
-    },
-
-    /**
-     * Create generic EPUB icon as SVG
-     * @returns {string} SVG HTML string
-     */
-    _createGenericEPUBIcon() {
-        return `
-            <svg style="width: 48px; height: 72px;" viewBox="0 0 48 72" xmlns="http://www.w3.org/2000/svg">
-                <!-- Book cover -->
-                <rect x="6" y="3" width="36" height="66" rx="2.5"
-                      fill="#5a8ee8" stroke="#3676d8" stroke-width="2"/>
-                <!-- Book spine line -->
-                <path d="M6 13 L42 13" stroke="#3676d8" stroke-width="1.8"/>
-                <!-- Text lines -->
-                <path d="M10 22 L38 22 M10 32 L38 32 M10 42 L32 42"
-                      stroke="white" stroke-width="2.2" stroke-linecap="round" opacity="0.8"/>
-                <!-- EPUB badge -->
-                <circle cx="24" cy="56" r="5" fill="white" opacity="0.9"/>
-                <text x="24" y="60" text-anchor="middle" font-size="6"
-                      fill="#3676d8" font-weight="bold">E</text>
-            </svg>
-        `;
+        renderTranslationTitle(file);
     },
 
     /**
@@ -608,7 +733,6 @@ export const TranslationTracker = {
      * @param {Object} stats - Statistics object
      */
     updateStats(fileType, stats) {
-        // Use ProgressManager.update() which calculates progress from stats
         ProgressManager.update({ stats: stats }, fileType);
         this.updateOpenRouterCost(stats);
     },
@@ -629,7 +753,8 @@ export const TranslationTracker = {
         // Show cost grid if there's any cost or token data
         if (cost > 0 || totalTokens > 0) {
             DomHelpers.show('openrouterCostGrid');
-            DomHelpers.setText('openrouterCost', '$' + cost.toFixed(4));
+            // '~' marks an estimate: usage.cost was missing for some requests
+            DomHelpers.setText('openrouterCost', (stats.openrouter_cost_estimated ? '~$' : '$') + cost.toFixed(4));
             DomHelpers.setText('openrouterTokens', totalTokens.toLocaleString());
         }
     },
@@ -644,31 +769,19 @@ export const TranslationTracker = {
     },
 
     /**
-     * Update progress bar
-     * @param {number} percent - Progress percentage (0-100)
-     */
-    updateProgress(percent) {
-        const progressBar = DomHelpers.getElement('progressBar');
-        if (!progressBar) return;
-
-        progressBar.style.width = percent + '%';
-        DomHelpers.setText(progressBar, Math.round(percent) + '%');
-    },
-
-    /**
      * Update file status in UI list
      * @param {string} fileName - File name
      * @param {string} newStatus - New status text
      * @param {string} [translationId] - Translation ID
      */
     updateFileStatusInList(fileName, newStatus, translationId = null) {
-        const fileListItem = DomHelpers.getOne(`#fileListContainer li[data-filename="${fileName}"] .file-status`);
+        const fileListItem = DomHelpers.getOne(`#fileListContainer li[data-filename="${CSS.escape(fileName)}"] .file-status`);
         if (fileListItem) {
-            DomHelpers.setText(fileListItem, `(${newStatus})`);
+            DomHelpers.setText(fileListItem, `(${getFileStatusLabel(newStatus)})`);
         }
 
         // Update in state
-        const filesToProcess = StateManager.getState('files.toProcess');
+        const filesToProcess = StateManager.getState('files.toProcess') || [];
         const fileObj = filesToProcess.find(f => f.name === fileName);
         if (fileObj) {
             fileObj.status = newStatus;
@@ -699,19 +812,54 @@ export const TranslationTracker = {
         this.updateFileStatusInList(
             currentFile.name,
             resultData.status === 'completed' ? 'Completed' :
-            (resultData.status === 'interrupted' ? 'Interrupted' : 'Error')
+            resultData.status === 'partial' ? 'Partial' :
+            resultData.status === 'interrupted' ? 'Interrupted' :
+            resultData.status === 'rate_limited' ? 'Rate Limited' : 'Error'
         );
+
+        if (resultData.status === 'completed' || resultData.status === 'partial') {
+            // Partial jobs still produced a best-effort output file; the card
+            // surfaces it together with the warning block and its advice.
+            this.renderCompletionCard(currentFile, resultData);
+        }
+
+        // Retire the id before nulling currentJob: this file's terminal event has
+        // been handled, so a duplicate copy of it arriving while the queue advances
+        // is no longer owned and is ignored by handleTranslationUpdate. Issue #225.
+        if (currentJob.translationId) {
+            const owned = StateManager.getState('translation.ownedJobIds') || [];
+            if (owned.includes(currentJob.translationId)) {
+                StateManager.setState(
+                    'translation.ownedJobIds',
+                    owned.filter(id => id !== currentJob.translationId)
+                );
+            }
+        }
 
         StateManager.setState('translation.currentJob', null);
 
         if (resultData.status === 'completed') {
             this.processNextFileInQueue();
         } else if (resultData.status === 'interrupted') {
-            MessageLogger.addLog('🛑 Batch processing stopped by user.');
+            MessageLogger.addLog(t('translation:batch_stopped_user_log'));
+            this.resetUIToIdle();
+        } else if (resultData.status === 'rate_limited') {
+            MessageLogger.addLog(t('translation:batch_paused_log'));
             this.resetUIToIdle();
         } else {
             this.processNextFileInQueue();
         }
+    },
+
+    /**
+     * Render a persistent success card for a completed file. Thin delegate to
+     * completion-card.js, which owns the card DOM, its warning block and its
+     * locale / active-state refresh.
+     * @param {Object} file - The file that just finished
+     * @param {Object} resultData - Final payload from the server (output_filename, output_dir)
+     */
+    renderCompletionCard(file, resultData) {
+        renderCompletionCardView(file, resultData);
     },
 
     /**
@@ -764,12 +912,12 @@ export const TranslationTracker = {
                 button.disabled = true;
                 button.style.opacity = '0.5';
                 button.style.cursor = 'not-allowed';
-                button.title = '⚠️ Cannot resume: a translation is already in progress';
+                button.title = t('translation:cannot_resume_in_progress_title');
             } else {
                 button.disabled = false;
                 button.style.opacity = '1';
                 button.style.cursor = 'pointer';
-                button.title = 'Resume this translation';
+                button.title = t('translation:resume_btn_title');
             }
         });
 
@@ -789,15 +937,15 @@ export const TranslationTracker = {
         const activeJobs = StateManager.getState('translation.activeJobs');
 
         if (hasActive) {
-            const activeNames = activeJobs.map(t => t.output_filename || 'Unknown').join(', ');
+            const activeNames = activeJobs.map(job => job.output_filename || t('translation:job_card_unknown')).join(', ');
             const bannerHtml = `
-                <div class="active-translation-warning" style="background: #fef3c7; border: 1px solid #f59e0b; padding: 12px; margin-bottom: 15px; border-radius: 6px;">
+                <div class="active-translation-warning" style="background: var(--warning-light-bg); border: 1px solid var(--warning-light-border); padding: 12px; margin-bottom: 15px; border-radius: 6px;">
                     <div style="display: flex; align-items: center; gap: 10px;">
                         <span style="font-size: 20px;">⚠️</span>
                         <div style="flex: 1;">
-                            <strong style="color: #92400e;">Active translation in progress</strong>
-                            <p style="margin: 5px 0 0 0; font-size: 13px; color: #78350f;">
-                                Resume disabled. Active translation(s): ${DomHelpers.escapeHtml(activeNames)}
+                            <strong style="color: var(--warning-light-text);">${t('translation:active_translation_warning_title')}</strong>
+                            <p style="margin: 5px 0 0 0; font-size: 13px; color: var(--warning-light-text);">
+                                ${t('translation:active_translation_warning_desc', { names: DomHelpers.escapeHtml(activeNames) })}
                             </p>
                         </div>
                     </div>
@@ -824,11 +972,11 @@ export const TranslationTracker = {
 
         DomHelpers.hide('interruptBtn');
         DomHelpers.setDisabled('interruptBtn', false);
-        DomHelpers.setText('interruptBtn', '⏹️ Interrupt Current & Stop Batch');
+        DomHelpers.setText('interruptBtn', t('translation:interrupt_batch_with_icon'));
 
         const filesToProcess = StateManager.getState('files.toProcess');
         DomHelpers.setDisabled('translateBtn', filesToProcess.length === 0 || !StatusManager.isConnected());
-        DomHelpers.setText('translateBtn', '▶️ Start Translation Batch');
+        DomHelpers.setText('translateBtn', t('translation:start_batch_with_icon'));
 
         if (filesToProcess.length === 0) {
             DomHelpers.hide('progressSection');

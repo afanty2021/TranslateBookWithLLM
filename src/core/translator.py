@@ -1,35 +1,214 @@
 """
 Translation module for LLM communication
 """
-import asyncio
-import time
 import re
+
 from tqdm.auto import tqdm
 
 from src.config import (
-    DEFAULT_MODEL, TRANSLATE_TAG_IN, TRANSLATE_TAG_OUT, SENTENCE_TERMINATORS,
-    THINKING_MODELS, ADAPTIVE_CONTEXT_INITIAL_THINKING
+    DEFAULT_MODEL, SENTENCE_TERMINATORS,
+    THINKING_MODELS, ADAPTIVE_CONTEXT_INITIAL_THINKING,
+    PLACEHOLDER_PREFIX, PLACEHOLDER_SUFFIX,
 )
-from prompts.prompts import generate_translation_prompt, generate_subtitle_block_prompt, generate_refinement_prompt
-from prompts.examples import ensure_example_ready, has_example_for_pair, PLACEHOLDER_EXAMPLES
-from .llm_client import default_client, LLMClient, create_llm_client, LLMResponse
-from .llm import ContextOverflowError, RepetitionLoopError, RateLimitError
+from src.core.common.source_residue import detect_source_residue, residue_log_message, residue_score
+from src.prompts.prompts import (
+    PLAIN_TEXT_KEEP_EMPHASIS_OPTION, generate_translation_prompt, generate_refinement_prompt,
+)
+from src.core.common.emphasis_markers import remove_markers
+from .llm import RateLimitError, LLMResponse
+from .request_core import (
+    ChunkStatus,
+    ContextBudget,
+    REFINEMENT_LABELS,
+    TRANSLATION_LABELS,
+    request_chunk,
+    # Re-exported: the raw-fallback guards used to live here.
+    RAW_FALLBACK_MAX_RATIO,  # noqa: F401
+    RAW_FALLBACK_MIN_RATIO,  # noqa: F401
+    RAW_FALLBACK_MIN_SOURCE_LENGTH,  # noqa: F401
+    _weighted_length,
+    raw_fallback_rejection_reason,  # noqa: F401
+    strip_raw_preamble,  # noqa: F401
+)
 from .post_processor import clean_translated_text
 from .context_optimizer import (
     AdaptiveContextManager,
-    validate_configuration,
     INITIAL_CONTEXT_SIZE,
-    CONTEXT_STEP
+    CONTEXT_STEP,
+    REFINEMENT_MIN_CONTEXT,
 )
-from .progress_tracker import TokenProgressTracker
-from .chunking.token_chunker import TokenChunker
-from typing import List, Dict, Tuple, Optional
+from .progress import Phase, ProgressReporter
+from typing import Callable, List, Dict, Tuple, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .job import JobConfig, JobContext
 
 
 # Configuration for context overflow recovery
 MAX_CHUNK_REDUCTION_ATTEMPTS = 3
 CHUNK_REDUCTION_FACTOR = 0.6  # Reduce to 60% of original size each attempt
 MIN_CHUNK_CHARACTERS = 200  # Minimum chunk size to attempt translation
+
+
+def _build_chunk_glossary_block(
+    chunk_content: str,
+    prompt_options: Optional[dict],
+    log_callback=None,
+    runtime_state: Optional[dict] = None,
+    *,
+    target_language: str = "",
+    match_target_forms: bool = False,
+) -> str:
+    """
+    Filter the active glossary against the current chunk and render a prompt block.
+
+    Reads `glossary_terms` (dict source -> target) and optional `glossary_config`
+    (GlossaryConfig) from prompt_options. Returns "" when no glossary is active
+    or when the glossary has neither a term matching this chunk nor any gendered
+    entity.
+
+    Two sections may be emitted:
+      - the cast block (gendered entities), which is NOT chunk-filtered, since
+        a passage referring to a character by pronoun alone contains no match
+        yet is exactly where the model would otherwise guess the gender;
+      - the glossary block, restricted to terms present in this chunk.
+
+    When the per-chunk cap is hit and `warn_on_cap` is enabled, logs a single
+    warning per job. The dedupe flag lives in `runtime_state` (a transient dict
+    owned by the caller) so it never leaks into the persisted prompt_options
+    snapshot. If runtime_state is None, a fresh local dict is used (warning
+    won't be deduped across calls — fine for ad-hoc uses).
+
+    Keyword-only args:
+        target_language: the job's target language, forwarded to
+            `build_glossary_block`. It selects the target-side inflection
+            instruction, emitted only for the languages listed in
+            `INFLECTED_TARGET_LANGUAGES` (see src/core/glossary/inflection.py).
+            Defaults to "" so existing callers keep the previous output.
+        match_target_forms: the chunk is a target-language draft (refinement
+            pass): match the glossary's target renderings instead of its
+            source terms, and word the block as "keep these exact forms".
+            Matching source keys against a ZH->FR draft would find nothing.
+    """
+    if not prompt_options:
+        return ""
+    terms = prompt_options.get("glossary_terms")
+    if not terms:
+        return ""
+    if prompt_options.get(PLAIN_TEXT_KEEP_EMPHASIS_OPTION) is True:
+        # EPUB Plain Text Mode with emphasis markers (issue #352): a marker
+        # inside a term ("Lord <i>Kar</i>") must not hide it from matching.
+        chunk_content = remove_markers(chunk_content)
+    try:
+        from src.core.glossary import (
+            build_cast_block,
+            build_glossary_block,
+            build_refinement_glossary_block,
+            filter_glossary,
+            GlossaryConfig,
+            target_language_is_inflected,
+        )
+    except ImportError:
+        return ""
+    config = prompt_options.get("glossary_config") or GlossaryConfig()
+    if match_target_forms:
+        sources_by_target: Dict[str, List[str]] = {}
+        for source, target in terms.items():
+            if target and target.strip():
+                sources_by_target.setdefault(target.strip(), []).append(source)
+        # An inflected target rarely shows its dictionary form verbatim, so
+        # an inflected ending after the rendering still counts as a match.
+        matched_targets, capped = filter_glossary(
+            chunk_content, {t: t for t in sources_by_target}, config,
+            prefix=target_language_is_inflected(target_language),
+        )
+        filtered = {
+            source: terms[source]
+            for target in matched_targets
+            for source in sources_by_target[target]
+        }
+    else:
+        filtered, capped = filter_glossary(chunk_content, terms, config)
+
+    if runtime_state is None:
+        runtime_state = {}
+
+    if capped and config.warn_on_cap and not runtime_state.get("glossary_cap_warned"):
+        runtime_state["glossary_cap_warned"] = True
+        if log_callback:
+            log_callback(
+                "glossary_capped",
+                f"⚠️ Glossary cap reached: more than {config.max_entries} terms matched in a single chunk. "
+                f"Excess entries are dropped — increase `max_entries` if you need full coverage."
+            )
+
+    metadata = prompt_options.get("glossary_term_metadata") or None
+
+    cast_block, cast_capped = build_cast_block(
+        terms,
+        term_metadata=metadata,
+        max_entries=getattr(config, "max_cast_entries", None) or 0,
+    )
+
+    if cast_capped and config.warn_on_cap and not runtime_state.get("cast_cap_warned"):
+        runtime_state["cast_cap_warned"] = True
+        if log_callback:
+            log_callback(
+                "glossary_cast_capped",
+                f"⚠️ Cast block cap reached: more than {config.max_cast_entries} glossary entries "
+                f"carry a gender. Entries beyond the cap are dropped from the per-chunk gender "
+                f"reference — raise `max_cast_entries` if the whole cast must be listed."
+            )
+
+    render = build_refinement_glossary_block if match_target_forms else build_glossary_block
+    glossary_block = (
+        render(
+            filtered, target_language=target_language, term_metadata=metadata
+        ) if filtered else ""
+    )
+
+    if not cast_block and not glossary_block:
+        return ""
+    if not cast_block:
+        return glossary_block
+    if not glossary_block:
+        return cast_block
+    return f"{cast_block}\n{glossary_block}"
+
+
+# Previous-translation context handed to the next chunk's prompt: at most
+# this many words, and at most this weighted length (CJK counts 3, Hangul 2),
+# so unspaced scripts get a bounded tail too instead of the whole chunk.
+PREVIOUS_CONTEXT_MAX_WORDS = 25
+PREVIOUS_CONTEXT_MAX_WEIGHTED_CHARS = 300
+
+
+def previous_context_tail(text: Optional[str]) -> str:
+    """The end of a translation, used as the next chunk's previous context.
+
+    The single policy for every pipeline: the last PREVIOUS_CONTEXT_MAX_WORDS
+    whitespace-separated words, further capped at
+    PREVIOUS_CONTEXT_MAX_WEIGHTED_CHARS. A Chinese or Japanese translation has
+    no spaces, so the word rule alone would pass the whole previous chunk.
+    """
+    text = text or ""
+    words = text.split()
+    tail = " ".join(words[-PREVIOUS_CONTEXT_MAX_WORDS:]) if len(words) > PREVIOUS_CONTEXT_MAX_WORDS else text
+    if _weighted_length(tail) <= PREVIOUS_CONTEXT_MAX_WEIGHTED_CHARS:
+        return tail
+    budget = PREVIOUS_CONTEXT_MAX_WEIGHTED_CHARS
+    start = len(tail)
+    while start > 0:
+        weight = _weighted_length(tail[start - 1])
+        if weight > budget:
+            break
+        budget -= weight
+        start -= 1
+    cut = tail[start:]
+    # Do not start in the middle of a word when the text has spaces.
+    if start > 0 and not tail[start - 1].isspace() and " " in cut:
+        cut = cut.split(" ", 1)[1]
+    return cut.lstrip()
 
 
 def split_chunk_for_retry(main_content: str, target_ratio: float = 0.5) -> Tuple[str, str]:
@@ -43,11 +222,45 @@ def split_chunk_for_retry(main_content: str, target_ratio: float = 0.5) -> Tuple
         target_ratio: Target position for split (0.5 = middle)
 
     Returns:
-        Tuple of (first_half, second_half)
+        Tuple of (first_half, second_half), both stripped. Use
+        split_chunk_preserving_separator to also get the whitespace between them.
     """
-    if not main_content.strip():
-        return main_content, ""
+    first, _, second = split_chunk_preserving_separator(main_content, target_ratio)
+    return first, second
 
+
+def split_chunk_preserving_separator(
+    main_content: str, target_ratio: float = 0.5
+) -> Tuple[str, str, str]:
+    """
+    Split a chunk in two for a context-overflow retry, keeping the separator.
+
+    Returns (first, separator, second) with first + separator + second equal
+    to main_content minus its outer whitespace, so the two translations can be
+    joined back with the original separator (a space inside a paragraph, a
+    blank line between paragraphs) instead of reflowing the text. Whenever the
+    content holds more than one character of text, both parts are non-empty.
+    """
+    content = main_content.strip()
+    if not content:
+        return content, "", ""
+    pos = _split_position(content, target_ratio)
+    # A split at either edge would leave one side empty and lose nothing only
+    # by luck; force a real split so the overflow loop always makes progress.
+    if pos <= 0 or pos >= len(content):
+        pos = max(1, min(len(content) - 1, len(content) // 2))
+    first = content[:pos].rstrip()
+    second = content[pos:].lstrip()
+    if not first or not second:
+        # Whitespace on one side only: split in the middle of the text instead.
+        mid = max(1, len(content) // 2)
+        first, second = content[:mid].rstrip(), content[mid:].lstrip()
+    separator = content[len(first):len(content) - len(second)]
+    return first, separator, second
+
+
+def _split_position(main_content: str, target_ratio: float) -> int:
+    """Index in main_content where split_chunk_preserving_separator cuts."""
     lines = main_content.split('\n')
     if len(lines) <= 1:
         # For single line, split at sentence boundary or middle
@@ -67,7 +280,7 @@ def split_chunk_for_retry(main_content: str, target_ratio: float = 0.5) -> Tuple
                 if abs(actual_pos - target_pos) < abs(best_split - target_pos):
                     best_split = actual_pos
 
-        return main_content[:best_split].strip(), main_content[best_split:].strip()
+        return best_split
 
     # For multi-line content, split at line boundaries
     target_line = int(len(lines) * target_ratio)
@@ -80,58 +293,39 @@ def split_chunk_for_retry(main_content: str, target_ratio: float = 0.5) -> Tuple
             best_line = i + 1
             break
 
-    first_half = '\n'.join(lines[:best_line])
-    second_half = '\n'.join(lines[best_line:])
+    # Never cut before the first or after the last non-empty line.
+    non_empty = [k for k, line in enumerate(lines) if line.strip()]
+    if len(non_empty) >= 2:
+        best_line = max(non_empty[0] + 1, min(best_line, non_empty[-1]))
+    return len('\n'.join(lines[:best_line]))
 
-    return first_half.strip(), second_half.strip()
 
 
-def reduce_chunk_content(main_content: str, reduction_factor: float = CHUNK_REDUCTION_FACTOR) -> str:
+
+
+def _require_client(llm_client):
+    """Return llm_client, or fail clearly when none was given.
+
+    There is no module-global fallback client: a request without the job's
+    provider must fail clearly rather than reach an arbitrary endpoint.
     """
-    Reduce chunk content size while preserving sentence boundaries.
-
-    Args:
-        main_content: The text content to reduce
-        reduction_factor: Target size as fraction of original (e.g., 0.6 = 60%)
-
-    Returns:
-        Reduced content string
-    """
-    if not main_content.strip():
-        return main_content
-
-    target_length = int(len(main_content) * reduction_factor)
-
-    if target_length < MIN_CHUNK_CHARACTERS:
-        # Content is already small, just return first part
-        first_half, _ = split_chunk_for_retry(main_content, reduction_factor)
-        return first_half
-
-    lines = main_content.split('\n')
-    if len(lines) <= 1:
-        # Single line - truncate at sentence boundary
-        first_half, _ = split_chunk_for_retry(main_content, reduction_factor)
-        return first_half
-
-    # Multi-line content - take first N lines that fit
-    target_lines = max(1, int(len(lines) * reduction_factor))
-
-    # Adjust to sentence boundary
-    for i in range(target_lines - 1, min(len(lines), target_lines + 3)):
-        line_stripped = lines[i].strip()
-        if line_stripped and line_stripped.endswith(SENTENCE_TERMINATORS):
-            target_lines = i + 1
-            break
-
-    return '\n'.join(lines[:target_lines]).strip()
+    if llm_client is None:
+        raise ValueError(
+            "No LLM client was provided for this request. Create one with "
+            "create_llm_provider() for the job's provider."
+        )
+    return llm_client
 
 
+def _join_split_translations(parts: List[Tuple[str, str]]) -> Optional[str]:
+    """Join (separator_before, translation) pieces back into one text."""
+    if not parts:
+        return None
+    return parts[0][1] + "".join(sep + text for sep, text in parts[1:])
 
 
 async def _make_llm_request_with_adaptive_context(
     main_content: str,
-    context_before: str,
-    context_after: str,
     previous_translation_context: str,
     source_language: str,
     target_language: str,
@@ -141,207 +335,110 @@ async def _make_llm_request_with_adaptive_context(
     has_placeholders: bool,
     prompt_options: dict = None,
     context_manager: AdaptiveContextManager = None,
-    placeholder_format: Optional[Tuple[str, str]] = None
+    placeholder_format: Optional[Tuple[str, str]] = None,
+    runtime_state: Optional[dict] = None,
+    raw_response_callback: Optional[Callable[[LLMResponse], None]] = None,
+    answer_check: Optional[Callable[[str, str], Optional[str]]] = None,
+    on_rejected: Optional[Callable[[str], None]] = None,
 ) -> Tuple[Optional[str], str, Optional[LLMResponse]]:
     """
-    Make LLM request with adaptive context sizing.
+    Translate one chunk through the shared request core, splitting it on a
+    context overflow the context manager cannot absorb.
 
-    This function uses the AdaptiveContextManager to:
-    1. Start with a small context
-    2. Retry with larger context if needed
-    3. Return token usage info for the manager to learn from
+    Every response guard (empty, truncated, unclosed tag, extraction, raw
+    fallback, adaptive context growth) lives in ``request_chunk``; this
+    function only owns the overflow split: the chunk is cut at a sentence or
+    line boundary, each piece is translated in order and the translations are
+    joined back with the source separators.
 
     Args:
         main_content: Text to translate
-        context_before: Context before main content
-        context_after: Context after main content
         previous_translation_context: Previous translation for consistency
         source_language: Source language
         target_language: Target language
-        model: LLM model name
-        llm_client: LLM client instance
+        model: LLM model name (logs only; the provider carries its model)
+        llm_client: LLM provider instance
         log_callback: Logging callback function
-        has_placeholders: If True, includes placeholder preservation instructions (for EPUB HTML tags)
+        has_placeholders: If True, includes placeholder preservation
+            instructions and forbids the raw-response fallback
         prompt_options: Optional dict with prompt customization options
         context_manager: AdaptiveContextManager for context sizing
+        raw_response_callback: Optional callable receiving every LLMResponse
+            as it arrives, before extraction or any retry decision. Errors it
+            raises are swallowed: recording must never break a translation.
+        answer_check: Optional ``(source, answer) -> reason | None`` applied
+            by the request core to every tagged answer (see
+            ``request_core.tagged_answer_problem``).
+        on_rejected: Optional callable receiving the reason when the chunk
+            failed because its answer was rejected or cut off (as opposed to
+            the provider failing), so the caller can retry with a reinforced
+            prompt.
 
     Returns:
-        Tuple of (translated_text or None, actual_content_translated, LLMResponse)
+        Tuple of (translated_text or None, main_content, last LLMResponse);
+        the response's ``was_fallback`` is True when any piece came from an
+        untagged raw answer.
     """
+    client = _require_client(llm_client)
     current_content = main_content
-    remaining_content = ""
-    all_translations = []
+    # Pieces still to translate after a context-overflow split, each with the
+    # source whitespace that separated it from the piece before it.
+    remaining: List[Tuple[str, str]] = []
+    current_sep = ""
+    # (separator_before, translation) per translated piece.
+    all_translations: List[Tuple[str, str]] = []
     reduction_attempt = 0
     last_response: Optional[LLMResponse] = None
+    used_raw_fallback = False
 
     while current_content.strip():
-        try:
-            # Generate prompts
-            prompt_pair = generate_translation_prompt(
-                current_content,
-                context_before,
-                context_after,
-                previous_translation_context,
-                source_language,
-                target_language,
-                has_placeholders=has_placeholders,
-                prompt_options=prompt_options,
-                placeholder_format=placeholder_format
-            )
+        glossary_block = _build_chunk_glossary_block(
+            current_content, prompt_options, log_callback=log_callback,
+            runtime_state=runtime_state, target_language=target_language,
+        )
+        prompt_pair = generate_translation_prompt(
+            current_content,
+            previous_translation_context,
+            source_language,
+            target_language,
+            has_placeholders=has_placeholders,
+            prompt_options=prompt_options,
+            placeholder_format=placeholder_format,
+            glossary_block=glossary_block,
+        )
+        if log_callback and reduction_attempt == 0:
+            log_callback("llm_request", "Sending request to LLM", data={
+                'type': 'llm_request',
+                'system_prompt': prompt_pair.system,
+                'user_prompt': prompt_pair.user,
+                'model': model
+            })
 
-            # Log the request
-            if log_callback and reduction_attempt == 0:
-                log_callback("llm_request", "Sending request to LLM", data={
-                    'type': 'llm_request',
-                    'system_prompt': prompt_pair.system,
-                    'user_prompt': prompt_pair.user,
-                    'model': model
-                })
+        outcome = await request_chunk(
+            client, prompt_pair,
+            source_text=current_content,
+            allow_raw_fallback=not has_placeholders,
+            context_manager=context_manager,
+            log_callback=log_callback,
+            labels=TRANSLATION_LABELS,
+            raw_response_callback=raw_response_callback,
+            answer_check=answer_check,
+        )
+        if outcome.response is not None:
+            last_response = outcome.response
 
-            start_time = time.time()
-            client = llm_client or default_client
-
-            # Set context from manager if available
-            if context_manager and hasattr(client, 'context_window'):
-                new_ctx = context_manager.get_context_size()
-                if client.context_window != new_ctx:
-                    if log_callback:
-                        log_callback("context_update",
-                            f"📐 Updating context window: {client.context_window} → {new_ctx}")
-                    else:
-                        tqdm.write(f"\n📐 Context: {client.context_window} → {new_ctx}")
-                client.context_window = new_ctx
-
-            llm_response = await client.generate(
-                prompt_pair.user, system_prompt=prompt_pair.system
-            )
-            execution_time = time.time() - start_time
-
-            if not llm_response:
-                return None, main_content, None
-
-            last_response = llm_response
-            full_raw_response = llm_response.content
-
-            # Check if we should retry with larger context (adaptive strategy)
-            if context_manager and llm_response.was_truncated:
-                if context_manager.should_retry_with_larger_context(
-                    llm_response.was_truncated, llm_response.context_used
-                ):
-                    context_manager.increase_context()
-                    continue  # Retry with larger context
-
-            # Log the response
-            if log_callback:
-                log_callback("llm_response", "LLM Response received", data={
-                    'type': 'llm_response',
-                    'response': full_raw_response,
-                    'execution_time': execution_time,
-                    'model': model,
-                    'tokens': {
-                        'prompt': llm_response.prompt_tokens,
-                        'completion': llm_response.completion_tokens,
-                        'total': llm_response.context_used,
-                        'limit': llm_response.context_limit
-                    }
-                })
-
-            # Extract translation
-            translated_text = client.extract_translation(full_raw_response)
-
-            if translated_text:
-                all_translations.append(translated_text)
-            else:
-                # Extraction failed - tags not found or malformed
-                if log_callback:
-                    log_callback("translation_extraction_failed",
-                        "⚠️ WARNING: Failed to extract translation (tags not found or malformed)")
-                    log_callback("translation_extraction_failed_preview",
-                        f"Response preview (first 300 chars): {full_raw_response[:300]}")
-
-                # For EPUB with placeholders, failing to extract is CRITICAL
-                # because using the raw response would include <TRANSLATION> tags in the HTML
-                if has_placeholders:
-                    if log_callback:
-                        log_callback("epub_extraction_critical_fail",
-                            "CRITICAL: Cannot use raw response for EPUB (would corrupt HTML structure)")
-                    return None, main_content, last_response
-
-                # For plain text, try fallback to raw response (legacy behavior)
-                if current_content not in full_raw_response:
-                    if log_callback:
-                        log_callback("using_raw_response_fallback",
-                            "Using raw response as fallback (plain text mode)")
-                    all_translations.append(full_raw_response.strip())
-                else:
-                    # Response contains input - this is an error
-                    if log_callback:
-                        log_callback("llm_prompt_in_response_warning",
-                            "WARNING: LLM response seems to contain input. Discarded.")
-                    return None, main_content, last_response
-
-            # If we had remaining content from a previous split, translate it
-            if remaining_content.strip():
-                current_content = remaining_content
-                remaining_content = ""
-                # Update context for continuity
-                if all_translations:
-                    words = all_translations[-1].split()
-                    previous_translation_context = " ".join(words[-25:]) if len(words) > 25 else all_translations[-1]
-                reduction_attempt = 0  # Reset for new content
-                continue
-
-            # Success - combine all translations
-            combined = "\n".join(all_translations) if all_translations else None
-            return combined, main_content, last_response
-
-        except RepetitionLoopError as e:
-            # Repetition loop detected - this typically happens with thinking models
-            # when context window is too small. Try increasing context.
-            if context_manager:
-                old_context = context_manager.get_context_size()
-                # Force a larger context increase for repetition loops
-                context_manager.increase_context()
-                context_manager.increase_context()  # Double increase for repetition loops
-                new_context = context_manager.get_context_size()
-
-                if new_context > old_context:
-                    if log_callback:
-                        log_callback("repetition_loop_retry",
-                            f"🔄 Repetition loop detected! Increasing context from {old_context} to {new_context} tokens")
-                    else:
-                        tqdm.write(f"\n🔄 Repetition loop - increasing context to {new_context}")
-                    continue  # Retry with larger context
-
-            # No context manager or can't increase further
-            if log_callback:
-                log_callback("repetition_loop_fatal",
-                    f"⚠️ Repetition loop detected and cannot recover. "
-                    f"Try manually increasing OLLAMA_NUM_CTX. Error: {e}")
-            else:
-                tqdm.write(f"\n⚠️ Repetition loop detected - increase OLLAMA_NUM_CTX")
-            return None, main_content, last_response
-
-        except ContextOverflowError as e:
-            # If we have a context manager, try increasing context
-            if context_manager and context_manager.should_retry_with_larger_context(True, 0):
-                context_manager.increase_context()
-                continue  # Retry with larger context
-
+        if outcome.status is ChunkStatus.OVERFLOW:
             reduction_attempt += 1
-
             if reduction_attempt > MAX_CHUNK_REDUCTION_ATTEMPTS:
                 if log_callback:
                     log_callback("context_overflow_fatal",
                         f"⚠️ Context overflow: Max reduction attempts ({MAX_CHUNK_REDUCTION_ATTEMPTS}) "
-                        f"exceeded. Original error: {e}")
+                        f"exceeded. Original error: {outcome.detail}")
                 else:
                     tqdm.write(f"\n⚠️ Context overflow after {MAX_CHUNK_REDUCTION_ATTEMPTS} reduction attempts")
                 return None, main_content, last_response
 
-            # Calculate new reduction factor
             reduction_factor = CHUNK_REDUCTION_FACTOR ** reduction_attempt
-
             if log_callback:
                 log_callback("context_overflow_retry",
                     f"⚠️ Context overflow detected! Reducing chunk to {reduction_factor*100:.0f}% "
@@ -349,73 +446,186 @@ async def _make_llm_request_with_adaptive_context(
             else:
                 tqdm.write(f"\n⚠️ Context overflow - reducing chunk (attempt {reduction_attempt})")
 
-            # Split the content
-            first_part, second_part = split_chunk_for_retry(current_content, reduction_factor)
-
-            if len(first_part) < MIN_CHUNK_CHARACTERS and not all_translations:
-                # Can't reduce further without losing too much content
+            first_part, separator, second_part = split_chunk_preserving_separator(
+                current_content, reduction_factor)
+            if not first_part or (len(first_part) < MIN_CHUNK_CHARACTERS and not all_translations):
                 if log_callback:
                     log_callback("context_overflow_fatal",
                         f"⚠️ Cannot reduce chunk further (min size: {MIN_CHUNK_CHARACTERS} chars)")
                 return None, main_content, last_response
 
             current_content = first_part
-            # Accumulate remaining content for later
-            if second_part.strip():
-                remaining_content = second_part + ("\n" + remaining_content if remaining_content else "")
+            # The second part goes first in the queue: it precedes every piece
+            # already waiting there. Its separator travels with it, so the
+            # translations are joined back exactly as the source was.
+            if second_part:
+                remaining.insert(0, (separator, second_part))
+            continue
 
-    # Shouldn't reach here normally
-    return "\n".join(all_translations) if all_translations else None, main_content, last_response
+        if not outcome.ok:
+            if outcome.status is ChunkStatus.REPETITION and not log_callback:
+                tqdm.write("\n⚠️ Repetition loop detected - increase OLLAMA_NUM_CTX")
+            if on_rejected and outcome.status in (ChunkStatus.REFUSED, ChunkStatus.TRUNCATED):
+                on_rejected(outcome.detail or outcome.status.value)
+            return None, main_content, last_response
+
+        all_translations.append((current_sep, outcome.text))
+        if outcome.status is ChunkStatus.FALLBACK:
+            used_raw_fallback = True
+
+        if remaining:
+            current_sep, current_content = remaining.pop(0)
+            previous_translation_context = previous_context_tail(all_translations[-1][1])
+            reduction_attempt = 0
+            continue
+        break
+
+    # was_fallback must survive a later split request overwriting
+    # last_response, so it is applied once, on the response returned.
+    if used_raw_fallback and last_response is not None:
+        last_response.was_fallback = True
+    return _join_split_translations(all_translations), main_content, last_response
 
 
 # Legacy wrapper for backward compatibility
-async def _make_llm_request_with_overflow_handling(
+
+def _placeholder_tokens(text: str, placeholder_format: Optional[Tuple[str, str]]) -> List[str]:
+    """Sorted placeholder tokens of `text`, used to compare two answers."""
+    prefix, suffix = placeholder_format or (PLACEHOLDER_PREFIX, PLACEHOLDER_SUFFIX)
+    return sorted(re.findall(re.escape(prefix) + r"\d+" + re.escape(suffix), text or ""))
+
+
+async def _retry_on_source_residue(
+    translated_text: str,
+    *,
     main_content: str,
-    context_before: str,
-    context_after: str,
-    previous_translation_context: str,
     source_language: str,
     target_language: str,
-    model: str,
-    llm_client,
     log_callback,
     has_placeholders: bool,
-    prompt_options: dict = None,
-    placeholder_format: Optional[Tuple[str, str]] = None
-) -> Tuple[Optional[str], str]:
-    """Legacy wrapper - calls the new adaptive function without a context manager"""
-    result, content, _ = await _make_llm_request_with_adaptive_context(
-        main_content, context_before, context_after, previous_translation_context,
-        source_language, target_language, model, llm_client, log_callback,
-        has_placeholders, prompt_options, context_manager=None,
-        placeholder_format=placeholder_format
+    prompt_options: Optional[dict],
+    placeholder_format: Optional[Tuple[str, str]],
+    on_raw_fallback: Optional[Callable[[], None]],
+    **request_kwargs,
+) -> Tuple[str, bool]:
+    """Re-ask once when an answer still holds source-language text (issue #270).
+
+    Returns ``(answer, retry_won)``. The retry states what went wrong in the
+    prompt. The answer with the least residue wins; in placeholder mode a
+    retry that lost or invented a placeholder never replaces an answer that
+    kept them all, since the caller would then throw away a usable chunk.
+    Every finding earns this retry, including the retry-only ones (echo,
+    leftover Latin text, single lowercase source words); callers then run `detect_blocking_residue` on what
+    comes back and record the chunk as untranslated only for a blocking
+    finding.
+
+    The retry reports a raw-response fallback through `on_raw_fallback` only
+    when its answer is the one kept; when the first answer is kept, the
+    caller reports that one as usual.
+    """
+    if (prompt_options or {}).get('source_residue_retry'):
+        return translated_text, False
+    # Glossary terms may legitimately stay in their source form (spells,
+    # coined words): never treat them as leftover lowercase words (#353).
+    glossary_terms = (prompt_options or {}).get('glossary_terms') or {}
+    allowed_terms = [*glossary_terms.keys(), *glossary_terms.values()]
+    # Emphasis markers (EPUB Plain Text Mode, issue #352) are latin "words" on
+    # both sides, not leftover source text: scan without them.
+    keep_emphasis = (prompt_options or {}).get(PLAIN_TEXT_KEEP_EMPHASIS_OPTION) is True
+    scan_source = remove_markers(main_content) if keep_emphasis else main_content
+
+    def _scan(text: str) -> str:
+        return remove_markers(text) if keep_emphasis else text
+
+    report = detect_source_residue(scan_source, _scan(translated_text), source_language,
+                                   target_language, allowed_terms=allowed_terms)
+    if report is None:
+        return translated_text, False
+
+    if log_callback:
+        log_callback("source_residue_retry",
+                     f"⚠️ {residue_log_message(report, source_language)} - retrying once")
+
+    retry_was_fallback = False
+
+    def _mark_retry_fallback():
+        nonlocal retry_was_fallback
+        retry_was_fallback = True
+
+    retry_options = {**(prompt_options or {}), 'source_residue_retry': True}
+    retried = await generate_translation_request(
+        main_content,
+        source_language=source_language,
+        target_language=target_language,
+        log_callback=log_callback,
+        has_placeholders=has_placeholders,
+        prompt_options=retry_options,
+        placeholder_format=placeholder_format,
+        on_raw_fallback=_mark_retry_fallback,
+        **request_kwargs,
     )
-    return result, content
+    if not retried:
+        return translated_text, False
+
+    def _accept_retry() -> Tuple[str, bool]:
+        if retry_was_fallback and on_raw_fallback:
+            try:
+                on_raw_fallback()
+            except Exception as count_error:
+                if log_callback:
+                    log_callback("raw_fallback_count_failed",
+                        f"Could not record the raw-response fallback: {count_error}")
+        return retried, True
+
+    if has_placeholders:
+        expected = _placeholder_tokens(main_content, placeholder_format)
+        first_ok = _placeholder_tokens(translated_text, placeholder_format) == expected
+        retry_ok = _placeholder_tokens(retried, placeholder_format) == expected
+        if first_ok and not retry_ok:
+            return translated_text, False
+        if retry_ok and not first_ok:
+            return _accept_retry()
+
+    retry_report = detect_source_residue(scan_source, _scan(retried), source_language,
+                                         target_language, allowed_terms=allowed_terms)
+    if residue_score(retry_report) < residue_score(report):
+        if log_callback and retry_report is None:
+            log_callback("source_residue_recovered", "✓ Retry translated the leftover text")
+        return _accept_retry()
+    return translated_text, False
 
 
-async def generate_translation_request(main_content, context_before, context_after, previous_translation_context,
+async def generate_translation_request(main_content, previous_translation_context,
                                        source_language="English", target_language="Chinese", model=DEFAULT_MODEL,
                                        llm_client=None, log_callback=None, has_placeholders=False,
                                        prompt_options=None, context_manager: AdaptiveContextManager = None,
-                                       placeholder_format: Optional[Tuple[str, str]] = None):
+                                       placeholder_format: Optional[Tuple[str, str]] = None,
+                                       raw_response_callback: Optional[Callable[[LLMResponse], None]] = None,
+                                       on_raw_fallback: Optional[Callable[[], None]] = None,
+                                       answer_check: Optional[Callable[[str, str], Optional[str]]] = None,
+                                       on_rejected: Optional[Callable[[str], None]] = None):
     """
     Generate translation request to LLM API with automatic context overflow handling.
 
     Args:
         main_content (str): Text to translate
-        context_before (str): Context before main content
-        context_after (str): Context after main content
         previous_translation_context (str): Previous translation for consistency
         source_language (str): Source language
         target_language (str): Target language
         model (str): LLM model name
-        llm_client: LLM client instance
+        llm_client: LLM provider instance
         log_callback (callable): Logging callback function
         has_placeholders (bool): If True, includes placeholder preservation instructions
         prompt_options (dict): Optional dict with prompt customization options
         context_manager (AdaptiveContextManager): Optional context manager for adaptive retry on overflow
         placeholder_format (Tuple[str, str]): Optional tuple of (prefix, suffix) for placeholders.
             e.g., ('[', ']') for [0] format or ('[[', ']]') for [[0]] format
+        raw_response_callback (callable): Optional callable receiving every raw
+            LLMResponse (see _make_llm_request_with_adaptive_context)
+        on_raw_fallback (callable): Optional callable invoked (no arguments)
+            when the returned translation came from an untagged raw response,
+            so callers can count it in their stats.
+        answer_check / on_rejected: See _make_llm_request_with_adaptive_context.
 
     Returns:
         str: Translated text or None if failed
@@ -426,24 +636,56 @@ async def generate_translation_request(main_content, context_before, context_aft
             log_callback("skip_translation", f"Skipping LLM for single/empty character: '{main_content}'")
         return main_content
 
-    # Use the adaptive context handler
-    translated_text, _, _ = await _make_llm_request_with_adaptive_context(
-        main_content=main_content,
-        context_before=context_before,
-        context_after=context_after,
-        previous_translation_context=previous_translation_context,
-        source_language=source_language,
-        target_language=target_language,
-        model=model,
-        llm_client=llm_client,
-        log_callback=log_callback,
-        has_placeholders=has_placeholders,
-        prompt_options=prompt_options,
-        context_manager=context_manager,
-        placeholder_format=placeholder_format
-    )
+    # Each chunk gets its own context growth budget, and a chunk that still
+    # fails gives back what it grew.
+    with ContextBudget(context_manager) as budget:
+        translated_text, _, last_response = await _make_llm_request_with_adaptive_context(
+            main_content=main_content,
+            previous_translation_context=previous_translation_context,
+            source_language=source_language,
+            target_language=target_language,
+            model=model,
+            llm_client=llm_client,
+            log_callback=log_callback,
+            has_placeholders=has_placeholders,
+            prompt_options=prompt_options,
+            context_manager=context_manager,
+            placeholder_format=placeholder_format,
+            raw_response_callback=raw_response_callback,
+            answer_check=answer_check,
+            on_rejected=on_rejected,
+        )
+        if translated_text:
+            budget.succeeded()
 
     if translated_text:
+        translated_text, retry_won = await _retry_on_source_residue(
+            translated_text,
+            main_content=main_content,
+            previous_translation_context=previous_translation_context,
+            source_language=source_language,
+            target_language=target_language,
+            model=model,
+            llm_client=llm_client,
+            log_callback=log_callback,
+            has_placeholders=has_placeholders,
+            prompt_options=prompt_options,
+            context_manager=context_manager,
+            placeholder_format=placeholder_format,
+            raw_response_callback=raw_response_callback,
+            on_raw_fallback=on_raw_fallback,
+            answer_check=answer_check,
+            on_rejected=on_rejected,
+        )
+        if retry_won:
+            return translated_text
+        if on_raw_fallback and getattr(last_response, "was_fallback", False) is True:
+            try:
+                on_raw_fallback()
+            except Exception as count_error:
+                if log_callback:
+                    log_callback("raw_fallback_count_failed",
+                        f"Could not record the raw-response fallback: {count_error}")
         return translated_text
     else:
         err_msg = "ERROR: LLM API request failed"
@@ -454,320 +696,8 @@ async def generate_translation_request(main_content, context_before, context_aft
         return None
 
 
-async def translate_chunks(chunks, source_language, target_language, model_name,
-                          api_endpoint, log_callback=None,
-                          stats_callback=None, check_interruption_callback=None,
-                          llm_provider="ollama", gemini_api_key=None, openai_api_key=None,
-                          openrouter_api_key=None,
-                          context_window=2048, auto_adjust_context=True, min_chunk_size=5,
-                          checkpoint_manager=None, translation_id=None, resume_from_index=0,
-                          prompt_options=None, enable_refinement=False):
-    """
-    Translate a list of text chunks
 
-    Args:
-        chunks (list): List of chunk dictionaries
-        source_language (str): Source language
-        target_language (str): Target language
-        model_name (str): LLM model name
-        api_endpoint (str): API endpoint        log_callback (callable): Logging callback
-        stats_callback (callable): Statistics update callback
-        check_interruption_callback (callable): Interruption check callback
-        context_window (int): Initial context window size (num_ctx) - will be adapted
-        auto_adjust_context (bool): Enable adaptive context adjustment
-        min_chunk_size (int): Minimum chunk size when auto-adjusting
-        checkpoint_manager: CheckpointManager instance for saving progress
-        translation_id: Job ID for checkpoint saving
-        resume_from_index: Index to resume from (for resumed jobs)
-        prompt_options (dict): Optional dict with prompt customization options
-        enable_refinement (bool): If True, progress tracker splits progress 50/50 for translation+refinement
-
-    Returns:
-        tuple: (list of translated chunks, TokenProgressTracker instance)
-    """
-    total_chunks = len(chunks)
-    full_translation_parts = []
-    last_successful_llm_context = ""
-
-    # Initialize token-based progress tracker
-    # If refinement is enabled, progress will be split 50/50 between translation and refinement
-    progress_tracker = TokenProgressTracker(enable_refinement=enable_refinement)
-    progress_tracker.start()
-    token_counter = TokenChunker(max_tokens=800)  # Just for counting, max doesn't matter
-
-    # Register all chunks with their token counts
-    for chunk in chunks:
-        token_count = token_counter.count_tokens(chunk.get('main_content', ''))
-        progress_tracker.register_chunk(token_count)
-
-    # Get chunk_size from first chunk (assuming consistent chunking)
-    chunk_size = 25  # Default fallback
-    if chunks and 'main_content' in chunks[0]:
-        # Estimate chunk size from first chunk's line count
-        chunk_size = len(chunks[0]['main_content'].split('\n'))
-
-    # Handle resume: load previously translated chunks
-    if checkpoint_manager and translation_id and resume_from_index > 0:
-        checkpoint_data = checkpoint_manager.load_checkpoint(translation_id)
-        if checkpoint_data:
-            # Restore completed chunks
-            saved_chunks = checkpoint_data['chunks']
-            for i, chunk in enumerate(saved_chunks):
-                if chunk['status'] == 'completed' and chunk['translated_text']:
-                    full_translation_parts.append(chunk['translated_text'])
-                    progress_tracker.mark_completed(i, 0.0)  # No elapsed time for resumed chunks
-                elif chunk['status'] == 'failed':
-                    # Failed chunk - use original
-                    full_translation_parts.append(chunk['original_text'])
-                    progress_tracker.mark_failed(i)
-
-            # Restore translation context for continuity
-            if checkpoint_data.get('translation_context'):
-                context = checkpoint_data['translation_context']
-                last_successful_llm_context = context.get('last_llm_context', '')
-
-            stats = progress_tracker.get_stats()
-            if log_callback:
-                log_callback("checkpoint_resumed",
-                    f"Resumed from checkpoint: {stats.completed_chunks} chunks already completed, "
-                    f"resuming from chunk {resume_from_index + 1}/{total_chunks}")
-
-    if log_callback:
-        log_callback("txt_translation_loop_start", "Starting segment translation...")
-
-    # Validation at startup
-    if llm_provider == "ollama" and auto_adjust_context:
-        validation_warnings = validate_configuration(
-            chunk_size=chunk_size,
-            num_ctx=context_window,
-            model_name=model_name
-        )
-
-        for warning in validation_warnings:
-            if log_callback:
-                log_callback("context_validation_warning", warning)
-
-    # Create LLM client based on provider or custom endpoint
-    # Determine if model is a known thinking model for initial context sizing
-    # Thinking models need more context for their reasoning process
-    is_known_thinking_model = any(tm in model_name.lower() for tm in THINKING_MODELS)
-
-    # Start with appropriate initial context size based on model type
-    if auto_adjust_context:
-        if is_known_thinking_model:
-            initial_context = ADAPTIVE_CONTEXT_INITIAL_THINKING
-        else:
-            initial_context = INITIAL_CONTEXT_SIZE
-    else:
-        initial_context = context_window
-
-    llm_client = create_llm_client(llm_provider, gemini_api_key, api_endpoint, model_name,
-                                    openai_api_key, openrouter_api_key,
-                                    context_window=initial_context, log_callback=log_callback)
-
-    # Create adaptive context manager for Ollama provider
-    context_manager = None
-    if llm_provider == "ollama" and auto_adjust_context:
-        # Allow context to grow beyond user's initial setting if needed
-        # Most modern models support at least 8K-32K context
-        # The user's OLLAMA_NUM_CTX is the starting preference, not a hard limit
-        from .context_optimizer import MAX_CONTEXT_SIZE
-        context_manager = AdaptiveContextManager(
-            initial_context=initial_context,
-            context_step=CONTEXT_STEP,
-            max_context=MAX_CONTEXT_SIZE,  # Allow full range for auto-adjust
-            log_callback=log_callback
-        )
-        model_type = "thinking" if is_known_thinking_model else "standard"
-        if log_callback:
-            log_callback("context_adaptive",
-                f"🎯 Adaptive context enabled ({model_type} model): starting at {initial_context} tokens, "
-                f"max={MAX_CONTEXT_SIZE}, step={CONTEXT_STEP}")
-
-    # Detect thinking model status before translation loop
-    if llm_client and llm_provider == "ollama":
-        await llm_client.detect_thinking_model()
-
-    try:
-        iterator = tqdm(chunks, desc=f"Translating {source_language} to {target_language}", unit="seg") if not log_callback else chunks
-
-        for i, chunk_data in enumerate(iterator):
-            # Skip already processed chunks when resuming
-            if i < resume_from_index:
-                continue
-
-            if check_interruption_callback and check_interruption_callback():
-                if log_callback:
-                    log_callback("txt_translation_interrupted", f"Translation process for segment {i+1}/{total_chunks} interrupted by user signal.")
-                else:
-                    tqdm.write(f"\nTranslation interrupted by user at segment {i+1}/{total_chunks}.")
-                # Mark as paused when interrupted
-                if checkpoint_manager and translation_id:
-                    checkpoint_manager.mark_paused(translation_id)
-                # Add remaining untranslated chunks as original text so partial output is complete
-                # This ensures image markers and other content are preserved in partial EPUB
-                for remaining_chunk in chunks[i:]:
-                    full_translation_parts.append(remaining_chunk["main_content"])
-                break
-
-            # Update progress (token-based)
-            # Log progress summary periodically
-            if log_callback and i > 0 and i % 5 == 0:
-                log_callback("", "info", {
-                    'type': 'progress'
-                })
-                # Log context manager stats periodically
-                if context_manager:
-                    ctx_stats = context_manager.get_stats()
-                    log_callback("context_adaptive",
-                        f"📊 Context stats: current={ctx_stats['current_context']}, "
-                        f"avg_usage={ctx_stats['avg_usage']:.0f}, max_usage={ctx_stats['max_usage']}")
-
-            main_content_to_translate = chunk_data["main_content"]
-            context_before_text = chunk_data["context_before"]
-            context_after_text = chunk_data["context_after"]
-
-            # Measure translation time for this chunk
-            chunk_start_time = time.time()
-
-            if not main_content_to_translate.strip():
-                full_translation_parts.append(main_content_to_translate)
-                chunk_elapsed = time.time() - chunk_start_time
-                progress_tracker.mark_completed(i, chunk_elapsed)
-
-                if stats_callback:
-                    stats_callback(progress_tracker.get_stats().to_dict())
-                # Save checkpoint for empty chunks too
-                if checkpoint_manager and translation_id:
-                    stats = progress_tracker.get_stats()
-                    checkpoint_manager.save_checkpoint(
-                        translation_id=translation_id,
-                        chunk_index=i,
-                        original_text=main_content_to_translate,
-                        translated_text=main_content_to_translate,
-                        chunk_data=chunk_data,
-                        total_chunks=stats.total_chunks,
-                        completed_chunks=stats.completed_chunks,
-                        failed_chunks=stats.failed_chunks
-                    )
-                continue
-
-            # Skip LLM translation for single character chunks
-            if len(main_content_to_translate.strip()) <= 1:
-                if log_callback:
-                    log_callback("skip_translation", f"Skipping LLM for single/empty character: '{main_content_to_translate}'")
-                full_translation_parts.append(main_content_to_translate)
-                chunk_elapsed = time.time() - chunk_start_time
-                progress_tracker.mark_completed(i, chunk_elapsed)
-                continue
-
-            # Use adaptive context translation
-            try:
-                translated_chunk_text, _, llm_response = await _make_llm_request_with_adaptive_context(
-                    main_content=main_content_to_translate,
-                    context_before=context_before_text,
-                    context_after=context_after_text,
-                    previous_translation_context=last_successful_llm_context,
-                    source_language=source_language,
-                    target_language=target_language,
-                    model=model_name,
-                    llm_client=llm_client,
-                    log_callback=log_callback,
-                    has_placeholders=False,
-                    prompt_options=prompt_options,
-                    context_manager=context_manager
-                )
-            except RateLimitError as e:
-                # Rate limit hit after retries — save checkpoint and re-raise for auto-pause
-                if log_callback:
-                    retry_msg = f" (retry after ~{e.retry_after}s)" if e.retry_after else ""
-                    log_callback("rate_limit_pause",
-                        f"⏸️ Rate limited by {e.provider or 'API'}{retry_msg}. "
-                        f"Auto-pausing translation at chunk {i+1}/{total_chunks}...")
-                if checkpoint_manager and translation_id:
-                    translation_context = {'last_llm_context': last_successful_llm_context}
-                    stats = progress_tracker.get_stats()
-                    checkpoint_manager.save_checkpoint(
-                        translation_id=translation_id,
-                        chunk_index=i - 1 if i > 0 else 0,
-                        original_text=main_content_to_translate,
-                        translated_text=None,
-                        chunk_data=chunk_data,
-                        translation_context=translation_context,
-                        total_chunks=stats.total_chunks,
-                        completed_chunks=stats.completed_chunks,
-                        failed_chunks=stats.failed_chunks
-                    )
-                # Add remaining chunks as original text for partial output
-                for remaining_chunk in chunks[i:]:
-                    full_translation_parts.append(remaining_chunk["main_content"])
-                raise  # Re-raise to handlers.py
-
-            # Record success in context manager for adaptive learning
-            if translated_chunk_text is not None and llm_response and context_manager:
-                context_manager.record_success(
-                    prompt_tokens=llm_response.prompt_tokens,
-                    completion_tokens=llm_response.completion_tokens,
-                    context_limit=llm_response.context_limit
-                )
-
-            chunk_elapsed = time.time() - chunk_start_time
-
-            if translated_chunk_text is not None:
-                # Single point of cleaning - applies HTML entity cleanup and whitespace normalization
-                # Note: Does NOT remove TAG placeholders - those are handled by EPUB processor
-                # (placeholder format defined in src/core/epub/constants.py)
-                translated_chunk_text = clean_translated_text(translated_chunk_text)
-
-                full_translation_parts.append(translated_chunk_text)
-                progress_tracker.mark_completed(i, chunk_elapsed)
-
-                words = translated_chunk_text.split()
-                if len(words) > 25:
-                    last_successful_llm_context = " ".join(words[-25:])
-                else:
-                    last_successful_llm_context = translated_chunk_text
-            else:
-                err_msg_chunk = f"ERROR translating segment {i+1}. Original content preserved."
-                if log_callback:
-                    log_callback("txt_chunk_translation_error", err_msg_chunk)
-                else:
-                    tqdm.write(f"\n{err_msg_chunk}")
-                error_placeholder = f"[TRANSLATION_ERROR SEGMENT {i+1}]\n{main_content_to_translate}\n[/TRANSLATION_ERROR SEGMENT {i+1}]"
-                full_translation_parts.append(error_placeholder)
-                progress_tracker.mark_failed(i)
-                last_successful_llm_context = ""
-
-            if stats_callback:
-                stats_callback(progress_tracker.get_stats().to_dict())
-
-            # Save checkpoint after each chunk
-            if checkpoint_manager and translation_id:
-                translation_context = {
-                    'last_llm_context': last_successful_llm_context
-                }
-                stats = progress_tracker.get_stats()
-                checkpoint_manager.save_checkpoint(
-                    translation_id=translation_id,
-                    chunk_index=i,
-                    original_text=main_content_to_translate,
-                    translated_text=translated_chunk_text if translated_chunk_text is not None else None,
-                    chunk_data=chunk_data,
-                    translation_context=translation_context,
-                    total_chunks=stats.total_chunks,
-                    completed_chunks=stats.completed_chunks,
-                    failed_chunks=stats.failed_chunks
-                )
-    
-    finally:
-        # Clean up LLM client resources if created
-        if llm_client:
-            await llm_client.close()
-
-    return full_translation_parts, progress_tracker
-
-
-async def _make_refinement_request(
+async def _refinement_request_attempt(
     draft_translation: str,
     context_before: str,
     context_after: str,
@@ -778,173 +708,76 @@ async def _make_refinement_request(
     log_callback,
     has_placeholders: bool,
     prompt_options: dict = None,
-    context_manager: AdaptiveContextManager = None
+    context_manager: AdaptiveContextManager = None,
+    runtime_state: Optional[dict] = None,
 ) -> Tuple[Optional[str], Optional[LLMResponse]]:
     """
-    Make LLM request for refinement pass.
-
-    Similar to translation request but uses the refinement prompt.
-
-    Args:
-        draft_translation: First-pass translation to refine
-        context_before: Previously refined text for context
-        context_after: Text appearing after for context
-        previous_refined_context: Last refined text for consistency
-        target_language: Target language
-        model: LLM model name
-        llm_client: LLM client instance
-        log_callback: Logging callback function
-        has_placeholders: If True, includes placeholder preservation instructions
-        prompt_options: Optional dict with prompt customization options
-        context_manager: AdaptiveContextManager for context sizing
+    Refine one plain-text chunk through the shared request core.
 
     Returns:
-        Tuple of (refined_text or None, LLMResponse)
+        Tuple of (refined_text or None, last LLMResponse). None means "keep
+        the draft": every guard of ``request_chunk`` applies.
     """
-    # Extract refinement instructions from prompt_options
     refinement_instructions = prompt_options.get('refinement_instructions', '') if prompt_options else ''
 
-    # Generate refinement prompts
+    # Filter the glossary against the DRAFT (target language), on the terms'
+    # target forms: the renderings that survived the first pass are the ones
+    # to keep stable through refinement.
+    glossary_block = _build_chunk_glossary_block(
+        draft_translation, prompt_options, log_callback=log_callback,
+        runtime_state=runtime_state, target_language=target_language,
+        match_target_forms=True,
+    )
+
     prompt_pair = generate_refinement_prompt(
         draft_translation=draft_translation,
-        context_before=context_before,
-        context_after=context_after,
         previous_refined_context=previous_refined_context,
         target_language=target_language,
         has_placeholders=False,
         prompt_options=prompt_options,
-        additional_instructions=refinement_instructions
+        additional_instructions=refinement_instructions,
+        glossary_block=glossary_block,
     )
 
-    client = llm_client or default_client
-    last_response: Optional[LLMResponse] = None
+    client = _require_client(llm_client)
+    if log_callback:
+        log_callback("refinement_request", "Sending refinement request to LLM", data={
+            'type': 'refinement_request',
+            'system_prompt': prompt_pair.system,
+            'user_prompt': prompt_pair.user,
+            'model': model
+        })
 
-    # Retry loop with adaptive context (mirrors translation logic)
-    while True:
-        try:
-            # Log the request
-            if log_callback:
-                log_callback("refinement_request", "Sending refinement request to LLM", data={
-                    'type': 'refinement_request',
-                    'system_prompt': prompt_pair.system,
-                    'user_prompt': prompt_pair.user,
-                    'model': model
-                })
+    outcome = await request_chunk(
+        client, prompt_pair,
+        source_text=draft_translation,
+        allow_raw_fallback=True,
+        context_manager=context_manager,
+        log_callback=log_callback,
+        labels=REFINEMENT_LABELS,
+    )
+    return (outcome.text if outcome.ok else None), outcome.response
 
-            start_time = time.time()
 
-            # Set context from manager if available
-            if context_manager and hasattr(client, 'context_window'):
-                new_ctx = context_manager.get_context_size()
-                if client.context_window != new_ctx:
-                    if log_callback:
-                        log_callback("context_update",
-                            f"📐 Refinement context window: {client.context_window} → {new_ctx}")
-                    client.context_window = new_ctx
+async def _make_refinement_request(**kwargs) -> Tuple[Optional[str], Optional[LLMResponse]]:
+    """Refine one chunk with its own context growth budget.
 
-            llm_response = await client.make_request(
-                prompt_pair.user, model, system_prompt=prompt_pair.system
-            )
-            execution_time = time.time() - start_time
-
-            if not llm_response:
-                return None, None
-
-            last_response = llm_response
-
-            # Check if we should retry with larger context (adaptive strategy)
-            if context_manager and llm_response.was_truncated:
-                if context_manager.should_retry_with_larger_context(
-                    llm_response.was_truncated, llm_response.context_used
-                ):
-                    context_manager.increase_context()
-                    continue  # Retry with larger context
-
-            full_raw_response = llm_response.content
-
-            # Log the response
-            if log_callback:
-                log_callback("refinement_response", "Refinement response received", data={
-                    'type': 'refinement_response',
-                    'response': full_raw_response,
-                    'execution_time': execution_time,
-                    'model': model,
-                    'tokens': {
-                        'prompt': llm_response.prompt_tokens,
-                        'completion': llm_response.completion_tokens,
-                        'total': llm_response.context_used,
-                        'limit': llm_response.context_limit
-                    }
-                })
-
-            # Extract refined text
-            refined_text = client.extract_translation(full_raw_response)
-
-            if refined_text:
-                return refined_text, llm_response
-            else:
-                # Fallback to raw response if no tags found
-                if draft_translation not in full_raw_response:
-                    return full_raw_response.strip(), llm_response
-                else:
-                    if log_callback:
-                        log_callback("refinement_warning",
-                            "WARNING: Refinement response contains input. Using original.")
-                    return None, llm_response
-
-        except RepetitionLoopError as e:
-            # Repetition loop detected - try increasing context (double increase)
-            if context_manager:
-                old_context = context_manager.get_context_size()
-                context_manager.increase_context()
-                context_manager.increase_context()  # Double increase for repetition loops
-                new_context = context_manager.get_context_size()
-
-                if new_context > old_context:
-                    if log_callback:
-                        log_callback("refinement_repetition_retry",
-                            f"🔄 Refinement repetition loop! Increasing context from {old_context} to {new_context} tokens")
-                    continue  # Retry with larger context
-
-            # No context manager or can't increase further
-            if log_callback:
-                log_callback("refinement_error",
-                    f"⚠️ Refinement repetition loop, cannot recover: {e}")
-            return None, last_response
-
-        except ContextOverflowError as e:
-            # Context overflow - try increasing context
-            if context_manager and context_manager.should_retry_with_larger_context(True, 0):
-                context_manager.increase_context()
-                if log_callback:
-                    log_callback("refinement_overflow_retry",
-                        f"⚠️ Refinement context overflow! Retrying with context {context_manager.get_context_size()}")
-                continue  # Retry with larger context
-
-            # Can't increase further
-            if log_callback:
-                log_callback("refinement_error",
-                    f"⚠️ Refinement context overflow, cannot recover: {e}")
-            return None, last_response
+    Wraps _refinement_request_attempt: the context manager (if any) starts a
+    fresh per-chunk budget, and a chunk that still fails gives back the
+    context it grew, so one bad chunk cannot inflate every later request.
+    """
+    with ContextBudget(kwargs.get('context_manager')) as budget:
+        refined_text, llm_response = await _refinement_request_attempt(**kwargs)
+        if refined_text is not None:
+            budget.succeeded()
+    return refined_text, llm_response
 
 
 async def refine_chunks(
     translated_chunks: List[str],
     original_chunks: List[Dict],
-    target_language: str,
-    model_name: str,
-    api_endpoint: str,
-    log_callback=None,
-    stats_callback=None,
-    check_interruption_callback=None,
-    llm_provider="ollama",
-    gemini_api_key=None,
-    openai_api_key=None,
-    openrouter_api_key=None,
-    context_window=2048,
-    auto_adjust_context=True,
-    prompt_options=None,
-    progress_tracker: Optional[TokenProgressTracker] = None
+    job: "JobConfig",
+    ctx: "JobContext",
 ) -> List[str]:
     """
     Refine translated chunks with a second pass for literary quality improvement.
@@ -956,39 +789,41 @@ async def refine_chunks(
     Args:
         translated_chunks: List of translated text strings from first pass
         original_chunks: Original chunk dictionaries (for context structure)
-        target_language: Target language name
-        model_name: LLM model name
-        api_endpoint: API endpoint        log_callback: Logging callback
-        stats_callback: Statistics update callback
-        check_interruption_callback: Interruption check callback
-        llm_provider: LLM provider name
-        gemini_api_key: Gemini API key
-        openai_api_key: OpenAI API key
-        openrouter_api_key: OpenRouter API key
-        context_window: Initial context window size
-        auto_adjust_context: Enable adaptive context adjustment
-        prompt_options: Optional dict with prompt customization options
-        progress_tracker: Optional TokenProgressTracker for accurate progress tracking
+        job: The job. Its refine provider (``job.provider_for(refine=True)``)
+            builds the client; ``target_language``, ``context_window`` (2048
+            when unset), ``auto_adjust_context`` and ``prompt_options`` are
+            read from it.
+        ctx: Log, stats and interruption hooks.
 
     Returns:
         List of refined text strings
+
+    Raises:
+        RuntimeError: the LLM client cannot be created.
+        RateLimitError: re-raised with ``partial_result`` set to the complete
+            list (chunks from the failing one on are the unrefined drafts).
     """
+    provider = job.refine_provider_config()
+    llm_provider = provider.provider or "ollama"
+    model_name = provider.model or DEFAULT_MODEL
+    target_language = job.target_language
+    context_window = job.context_window or 2048
+    auto_adjust_context = job.auto_adjust_context
+    prompt_options = job.engine_prompt_options()
+    log_callback = ctx.log_callback
+    check_interruption_callback = ctx.check_interruption
+
     total_chunks = len(translated_chunks)
     refined_parts = []
     last_refined_context = ""
+    # Transient per-job state (e.g. glossary cap warning dedupe) — never persisted.
+    runtime_state: dict = {}
 
-    # Switch progress tracker to refinement phase (or create new one if not provided)
-    if progress_tracker is None:
-        # Standalone refinement (no prior translation pass)
-        progress_tracker = TokenProgressTracker(enable_refinement=False)
-        progress_tracker.start()
-        token_counter = TokenChunker(max_tokens=800)
-        for chunk_text in translated_chunks:
-            token_count = token_counter.count_tokens(chunk_text)
-            progress_tracker.register_chunk(token_count)
-    else:
-        # Part of two-phase workflow - switch to refinement phase
-        progress_tracker.start_refinement_phase()
+    # Chunk-counted, like every other engine. Whether this pass is the second
+    # phase of a translate→refine job is the job runner's business.
+    progress = ProgressReporter(ctx.stats_callback, phase=Phase.REFINING)
+    progress.begin(total_chunks)
+    progress.emit()
 
     if log_callback:
         log_callback("refinement_start", f"✨ Starting refinement pass ({total_chunks} chunks)...")
@@ -1000,8 +835,8 @@ async def refine_chunks(
     # - The prompt includes the already-translated text (input)
     # - Plus context before/after
     # - Plus instructions
-    # So we start with at least 4096 or the user's context_window, whichever is larger
-    REFINEMENT_MIN_CONTEXT = 4096
+    # So we start with at least REFINEMENT_MIN_CONTEXT or the user's context_window,
+    # whichever is larger
 
     if auto_adjust_context:
         if is_known_thinking_model:
@@ -1011,12 +846,17 @@ async def refine_chunks(
     else:
         initial_context = max(context_window, REFINEMENT_MIN_CONTEXT)
 
-    # Create LLM client
-    llm_client = create_llm_client(
-        llm_provider, gemini_api_key, api_endpoint, model_name,
-        openai_api_key, openrouter_api_key,
-        context_window=initial_context, log_callback=log_callback
-    )
+    # Create the provider. A failure must stop the pass: there is no safe
+    # fallback client for an arbitrary provider.
+    try:
+        from .llm.factory import create_llm_provider
+        llm_client = create_llm_provider(job.provider_for(
+            context_window=initial_context, log_callback=log_callback, refine=True))
+    except Exception as e:
+        if log_callback:
+            log_callback("refinement_client_failed",
+                f"❌ Could not create the LLM client for '{llm_provider}': {e}")
+        raise RuntimeError(f"Could not create the LLM client for '{llm_provider}': {e}") from e
 
     # Create adaptive context manager for Ollama
     context_manager = None
@@ -1032,7 +872,7 @@ async def refine_chunks(
             log_callback("refinement_context", f"📐 Refinement context: starting at {initial_context} tokens (min for refinement: {REFINEMENT_MIN_CONTEXT})")
 
     # Detect thinking model status
-    if llm_client and llm_provider == "ollama":
+    if llm_provider == "ollama":
         await llm_client.detect_thinking_model()
 
     try:
@@ -1056,24 +896,11 @@ async def refine_chunks(
                     refined_parts.append(remaining)
                 break
 
-            # Progress update (token-based)
-            # Measure refinement time for this chunk
-            chunk_start_time = time.time()
-
-            # Skip empty chunks
-            if not draft_text.strip():
-                refined_parts.append(draft_text)
-                chunk_elapsed = time.time() - chunk_start_time
-                progress_tracker.mark_completed(i, chunk_elapsed)
-                if stats_callback:
-                    stats_callback(progress_tracker.get_stats().to_dict())
-                continue
-
-            # Skip very short content
+            # Skip empty or very short content
             if len(draft_text.strip()) <= 1:
                 refined_parts.append(draft_text)
-                chunk_elapsed = time.time() - chunk_start_time
-                progress_tracker.mark_completed(i, chunk_elapsed)
+                progress.record()
+                progress.emit()
                 continue
 
             # Get context from original chunks if available
@@ -1096,7 +923,8 @@ async def refine_chunks(
                     log_callback=log_callback,
                     has_placeholders=False,
                     prompt_options=prompt_options,
-                    context_manager=context_manager
+                    context_manager=context_manager,
+                    runtime_state=runtime_state,
                 )
             except RateLimitError as e:
                 if log_callback:
@@ -1107,6 +935,10 @@ async def refine_chunks(
                 # Add remaining unrefined chunks as-is
                 for remaining in translated_chunks[i:]:
                     refined_parts.append(remaining)
+                # Invariant: len(refined_parts) == len(translated_chunks) here —
+                # the list is complete, chunks at index >= i are the unrefined
+                # drafts. Hand it to the caller so the partial pass can be saved.
+                e.partial_result = list(refined_parts)
                 raise  # Re-raise to handlers.py
 
             # Record success in context manager
@@ -1117,40 +949,36 @@ async def refine_chunks(
                     context_limit=llm_response.context_limit
                 )
 
-            chunk_elapsed = time.time() - chunk_start_time
+            if refined_text is not None:
+                refined_text = clean_translated_text(refined_text, target_language=target_language)
+                if not refined_text.strip():
+                    # Never let an empty refinement erase the chunk.
+                    refined_text = None
 
             if refined_text is not None:
-                # Clean the refined text
-                refined_text = clean_translated_text(refined_text)
                 refined_parts.append(refined_text)
-                progress_tracker.mark_completed(i, chunk_elapsed)
+                progress.record()
 
                 # Update context for next chunk
-                words = refined_text.split()
-                if len(words) > 25:
-                    last_refined_context = " ".join(words[-25:])
-                else:
-                    last_refined_context = refined_text
+                last_refined_context = previous_context_tail(refined_text)
             else:
                 # Keep original translation if refinement fails
                 if log_callback:
                     log_callback("refinement_chunk_failed",
                         f"Refinement failed for chunk {i+1}, keeping original translation")
                 refined_parts.append(draft_text)
-                progress_tracker.mark_failed(i)
+                progress.record(succeeded=False)
                 last_refined_context = ""
 
-            if stats_callback:
-                stats_callback(progress_tracker.get_stats().to_dict())
+            progress.emit()
 
     finally:
         if llm_client:
             await llm_client.close()
 
-    stats = progress_tracker.get_stats()
     if log_callback:
         log_callback("refinement_complete",
-            f"✨ Refinement complete: {stats.completed_chunks} refined, {stats.failed_chunks} kept original")
+            f"✨ Refinement complete: {progress.succeeded} refined, {progress.failed} kept original")
 
     return refined_parts
 

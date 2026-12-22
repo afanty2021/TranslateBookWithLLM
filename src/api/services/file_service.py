@@ -28,8 +28,15 @@ class FileService:
             filename: Name of the file to find
 
         Returns:
-            Path object if found, None otherwise
+            Path object if found, None otherwise. A name that is not a plain
+            file name (separator, '..', drive, network path) is never found,
+            whether or not the caller validated it first.
         """
+        from .path_validator import PathValidator
+
+        if not isinstance(filename, str) or not PathValidator.validate_filename(filename)[0]:
+            return None
+
         # Try main directory first
         main_path = self.output_dir / filename
         if main_path.exists() and main_path.is_file():
@@ -98,6 +105,11 @@ class FileService:
         if filename.endswith('.tmp'):
             return False
 
+        # Exclude the refine pass's working copy of a translated output; it
+        # only lives while a refine-after pass is paused (see JobRunner).
+        if filename.endswith('.pre-refine'):
+            return False
+
         # Exclude tmpXXXXXX pattern files (from text input processing)
         # These are created by tempfile.NamedTemporaryFile()
         if filename.startswith('tmp') and len(filename) > 3:
@@ -145,15 +157,13 @@ class FileService:
         Returns:
             Tuple of (success, error_message)
         """
+        from .path_validator import PathValidator
+
         try:
             file_path = Path(file_path_str)
 
-            # Resolve to absolute paths for comparison
-            file_path_resolved = file_path.resolve()
-            upload_dir_resolved = self.uploads_dir.resolve()
-
             # Security check - ensure file is within uploads directory
-            if not file_path_resolved.is_relative_to(upload_dir_resolved):
+            if not PathValidator.is_within_directory(file_path, self.uploads_dir):
                 return False, "Security: File not in uploads directory"
 
             # Delete the file if it exists
@@ -193,11 +203,21 @@ class FileService:
         import subprocess
         import platform
 
+        from .path_validator import PathValidator
+
+        # os.startfile / open / xdg-open run whatever handler the OS maps to
+        # the extension, so only translated documents and TTS audio qualify:
+        # never a script or executable that landed in the output directory.
+        if not PathValidator.is_openable(filename):
+            return False, "Opening this file type is not allowed", None
+
         file_path = self.find_file(filename)
         if not file_path:
             return False, "File not found", None
 
         abs_path = str(file_path.resolve())
+        if not PathValidator.is_openable(abs_path):
+            return False, "Opening this file type is not allowed", None
         system = platform.system()
 
         try:
@@ -212,3 +232,73 @@ class FileService:
 
         except Exception as e:
             return False, f"Failed to open file: {str(e)}", abs_path
+
+    def open_output_folder(self) -> tuple[bool, str, Optional[str]]:
+        """
+        Open the output (translations) folder in the system's file explorer.
+
+        Returns:
+            Tuple of (success, message, absolute_path)
+        """
+        import subprocess
+        import platform
+
+        folder = self.output_dir.resolve()
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            return False, f"Failed to prepare output folder: {str(e)}", str(folder)
+
+        abs_path = str(folder)
+        system = platform.system()
+
+        try:
+            if system == 'Windows':
+                subprocess.Popen(['explorer', abs_path], close_fds=True)
+            elif system == 'Darwin':
+                subprocess.run(['open', abs_path], check=True)
+            else:
+                subprocess.run(['xdg-open', abs_path], check=True)
+
+            return True, f"Opened folder: {abs_path}", abs_path
+
+        except Exception as e:
+            return False, f"Failed to open folder: {str(e)}", abs_path
+
+    def reveal_file(self, filename: str) -> tuple[bool, str, Optional[str]]:
+        """
+        Reveal a file in the system's file explorer (selecting the file when possible)
+
+        Args:
+            filename: Name of the file to reveal
+
+        Returns:
+            Tuple of (success, message, absolute_path)
+        """
+        import subprocess
+        import platform
+
+        file_path = self.find_file(filename)
+        if not file_path:
+            return False, "File not found", None
+
+        abs_path = str(file_path.resolve())
+        parent_dir = str(file_path.parent.resolve())
+        system = platform.system()
+
+        try:
+            if system == 'Windows':
+                # /select, and the path must be passed as two separate arguments,
+                # otherwise subprocess quotes them together and Explorer falls back
+                # to opening the user's default folder.
+                # Explorer returns exit code 1 even on success, so we don't check it.
+                subprocess.Popen(['explorer', '/select,', abs_path], close_fds=True)
+            elif system == 'Darwin':  # macOS
+                subprocess.run(['open', '-R', abs_path], check=True)
+            else:  # Linux and others — most file managers don't support file selection
+                subprocess.run(['xdg-open', parent_dir], check=True)
+
+            return True, f"Revealed file: {filename}", abs_path
+
+        except Exception as e:
+            return False, f"Failed to reveal file: {str(e)}", abs_path

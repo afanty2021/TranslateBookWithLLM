@@ -28,7 +28,7 @@ services:
 
       # Gemini Configuration (if using Gemini provider)
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
-      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.0-flash}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-3.6-flash}
 
       # OpenAI Configuration (if using OpenAI provider)
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
@@ -47,9 +47,8 @@ services:
       # Advanced Settings
       - MAX_TRANSLATION_ATTEMPTS=${MAX_TRANSLATION_ATTEMPTS:-3}
 
-      # SRT-specific
-      - SRT_LINES_PER_BLOCK=${SRT_LINES_PER_BLOCK:-5}
-      - SRT_MAX_CHARS_PER_BLOCK=${SRT_MAX_CHARS_PER_BLOCK:-500}
+      # SRT-specific (shared by translate and refine)
+      - SRT_LINES_PER_BLOCK=${SRT_LINES_PER_BLOCK:-10}
 
     # Health check to ensure service is running
     healthcheck:

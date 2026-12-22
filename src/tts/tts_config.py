@@ -5,8 +5,11 @@ Provides centralized configuration for TTS generation including
 provider selection, voice settings, and audio encoding options.
 """
 import os
-from dataclasses import dataclass, field
+import re
+from dataclasses import dataclass
 from typing import Optional, Dict
+
+from src.utils.lang_normalize import normalize_lang_key
 
 # Default voice mappings by language code
 # These are high-quality neural voices from Edge-TTS
@@ -82,6 +85,8 @@ DEFAULT_VOICES: Dict[str, str] = {
 
     # Portuguese
     "portuguese": "pt-BR-FranciscaNeural",
+    "portuguese (brazil)": "pt-BR-FranciscaNeural",
+    "portuguese (portugal)": "pt-PT-RaquelNeural",
     "pt": "pt-BR-FranciscaNeural",
     "pt-br": "pt-BR-FranciscaNeural",
     "pt-pt": "pt-PT-RaquelNeural",
@@ -366,6 +371,18 @@ class TTSConfig:
         }
         return format_extensions.get(self.output_format.lower(), '.opus')
 
+    @classmethod
+    def from_dict(cls, data: dict) -> 'TTSConfig':
+        """Rebuild an enabled config from ``to_dict()`` output (a job's TTS options).
+
+        Unknown keys are ignored; missing ones keep their defaults.
+        """
+        import dataclasses
+        known = {f.name for f in dataclasses.fields(cls)}
+        values = {k: v for k, v in (data or {}).items() if k in known}
+        values['enabled'] = True
+        return cls(**values)
+
     def to_dict(self) -> dict:
         """Convert to dictionary for serialization"""
         return {
@@ -391,6 +408,10 @@ class TTSConfig:
         """
         Get the language code for Chatterbox TTS.
 
+        Chatterbox has no regional variants, so both regional codes
+        ("pt-br", "pt-pt") and regional names ("Portuguese (Brazil)")
+        resolve to the base language it does support ("pt").
+
         Args:
             language: Target language name or code
 
@@ -403,9 +424,15 @@ class TTSConfig:
         if lang in CHATTERBOX_VOICES:
             return lang
 
-        # Try to match by full name
+        # Regional code: "pt-br" / "en_US" -> "pt" / "en"
+        base_code = re.split(r'[-_]', lang, maxsplit=1)[0]
+        if base_code in CHATTERBOX_VOICES:
+            return base_code
+
+        # Try to match by full name, with or without a regional suffix
+        base_name = normalize_lang_key(lang)
         for code, name in CHATTERBOX_VOICES.items():
-            if name.lower() == lang:
+            if name.lower() == base_name:
                 return code
 
         # Fallback to English
