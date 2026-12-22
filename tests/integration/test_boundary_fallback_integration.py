@@ -7,6 +7,10 @@ in the complete translation pipeline.
 
 import pytest
 
+# Mark all tests in this module as integration tests (excluded by default
+# via pytest.ini addopts; run with `pytest -m integration`).
+pytestmark = pytest.mark.integration
+
 
 def test_boundary_restoration_logic():
     """

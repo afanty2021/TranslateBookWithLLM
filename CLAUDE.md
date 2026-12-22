@@ -34,7 +34,7 @@ Rules:
 
 - **Do not patch a prompt by appending a new instruction for each bug.** First ask whether the problem can be solved in code (pre/post-processing, validation, retry, chunking) instead of in the prompt. Prefer the code fix when it exists.
 - **When a prompt change is necessary, keep it minimal.** Rephrase or merge with an existing instruction rather than adding a new one. Remove or shorten something if you add something. Never let the prompt grow without a reason that is worth its cost.
-- **Prove there is no regression.** A prompt change is not done because the targeted case now works. The primary tool is the prompt regression harness (`tests/prompt_eval/README.md`): run `python -m tests.prompt_eval diff` first to see which corpus cases the change touches, then `python -m tests.prompt_eval run` with at least one small local model (where dilution effects show up first), and paste the generated `report.md` into the PR. Also run the existing prompt tests (`tests/unit/test_plain_text_prompt_structure.py`, `tests/unit/style/`, `tests/unit/glossary/`, and related) and the real-LLM integration tests (`pytest tests/integration/test_real_llm_translation.py -v`, uses `.env`).
+- **Prove there is no regression.** A prompt change is not done because the targeted case now works. The primary tool is the prompt regression harness (`tests/prompt_eval/README.md`): run `python -m tests.prompt_eval diff` first to see which corpus cases the change touches, then `python -m tests.prompt_eval run` with at least one small local model (where dilution effects show up first), and paste the generated `report.md` into the PR. Also run the existing prompt tests (`tests/unit/test_plain_text_prompt_structure.py`, `tests/unit/style/`, `tests/unit/glossary/`, and related) and the real-LLM integration tests (`pytest tests/integration/test_real_llm_translation.py -v -m integration`, uses `.env`).
 - **Report the evidence.** In the PR description, state which tests and samples were run before and after, and what changed in the outputs. If the regression check could not be run (no LLM available, etc.), say so explicitly instead of claiming the change is safe.
 
 
@@ -48,23 +48,28 @@ The sections below are the fork's detailed project documentation (Chinese), kept
 
 ## 变更记录 (Changelog)
 
+**2026-12-22 v4**:
+- ✅ 更新项目架构以反映当前代码
+- ✅ 扩展 LLM Provider 系统：由 v3 的 8 个扩充到 10 个提供商（新增 LiteLLM、MLX）
+- ✅ 更新模块结构图和模块索引
+- ✅ 更新环境变量配置以匹配 `.env.example`
+- ✅ 更新测试策略（unit/integration/e2e/characterization/standalone/prompt_eval）
+- ✅ 更新项目统计：251 个 Python 文件，~65,000 行代码
+
 **2026-04-13 v3**:
 - ✅ 更新项目架构以反映大规模重构
-- ✅ 新增 LLM Provider 系统：支持 8 个提供商（Ollama, OpenAI, Gemini, DeepSeek, Mistral, OpenRouter, POE, NVIDIA NIM）
+- ✅ 新增 LLM Provider 系统
 - ✅ 新增适配器系统（adapters/）处理不同文件格式和错误恢复
 - ✅ 新增分块系统（chunking/）提供智能 Token 分块
 - ✅ 新增 DOCX 文档格式支持
 - ✅ 新增 Benchmark 框架用于性能测试
-- ✅ 新增提示词优化器（prompt_optimizer/）
+- ✅ 新增提示词优化器（tools/prompt_optimizer/）
 - ✅ 新增思考行为检测模块（thinking/）
-- ✅ 项目规模：174 个 Python 文件（相比 v2 的 85 个文件翻倍）
-- ✅ 新增功能：输出文件名占位符、HTTP 429 自动暂停、自适应上下文重试
 
 **2025-12-05 v2**:
 - ✅ 完成所有模块的CLAUDE.md文档创建
 - ✅ 新增persistence、utils、scripts、deployment、blueprints模块文档
 - ✅ 为所有模块添加测试策略章节
-- ✅ 覆盖率达到98%（共扫描85个文件中的83个）
 
 **2025-12-05 v1**: 初始化项目AI上下文文档，识别核心模块并生成架构总览。
 
@@ -72,28 +77,29 @@ The sections below are the fork's detailed project documentation (Chinese), kept
 
 ## 项目愿景
 
-TranslateBook with LLM (TBL) 是一个基于大语言模型的书籍翻译工具，旨在让用户能够简单、高效地翻译整个书籍、字幕和大型文本。该工具支持本地部署（通过Ollama）和云端API，确保隐私性同时控制成本。
+TranslateBook with LLM (TBL) 是一个基于大语言模型的书籍翻译工具，旨在让用户能够简单、高效地翻译整个书籍、字幕和大型文本。该工具支持本地部署（通过Ollama、MLX）和云端API，确保隐私性同时控制成本。
 
 ## 架构总览
 
 ### 核心特性
 - 🎯 **易于使用**：直观的Web界面，无需技术技能
-- 🔒 **隐私保护**：使用Ollama本地翻译，不向互联网发送文本
-- 💰 **成本效益**：Ollama免费使用，云端API成本可控
-- 📖 **格式保留**：EPUB文件保持结构，字幕保持时间轴
+- 🔒 **隐私保护**：使用Ollama/MLX本地翻译，不向互联网发送文本
+- 💰 **成本效益**：本地模型免费使用，云端API成本可控
+- 📖 **格式保留**：EPUB保持结构和样式，SRT保持时间轴
 - 🚀 **批量翻译**：支持多文件同时翻译
 - 🌍 **多语言支持**：支持任意语言间翻译
 - ⏸️ **断点续译**：支持暂停和恢复翻译任务
 - 🐳 **容器化部署**：提供Docker部署方案
 - 🆕 **智能重试**：HTTP 429 速率限制时自动暂停
 - 🆕 **自适应上下文**：根据模型能力动态调整上下文窗口
-- 🆕 **多提供商支持**：8个LLM提供商可选
+- 🆕 **多提供商支持**：10个LLM提供商可选
+- 🆕 **并行翻译**：支持多worker并行翻译（云提供商）
 
 ### 技术栈
-- **后端**: Python 3.8+, Flask, WebSocket, SQLite
+- **后端**: Python 3.11–3.14, Flask, Flask-SocketIO, WebSocket, SQLite
 - **前端**: 原生JavaScript, HTML/CSS
-- **AI支持**: Ollama, Gemini, OpenAI, DeepSeek, Mistral, OpenRouter, POE, NVIDIA NIM
-- **文件格式**: EPUB, SRT, TXT, DOCX
+- **AI支持**: 10个LLM提供商（见下文）
+- **文件格式**: EPUB, SRT, DOCX, PDF, TXT, Markdown, PGN, FB2
 - **部署**: Docker, docker-compose
 - **分块**: tiktoken (OpenAI tokenizer)
 - **TTS**: edge-tts, Chatterbox (可选)
@@ -105,47 +111,46 @@ graph TD
     A["(根) TranslateBookWithLLM"] --> B["src"];
     A --> C["scripts"];
     A --> D["deployment"];
-    A --> E["prompts"];
-    A --> F["根级配置"];
-    A --> G["benchmark"];
-    A --> H["prompt_optimizer"];
+    A --> E["benchmark"];
+    A --> F["tools"];
+    A --> G["tests"];
+    A --> H["docs"];
 
     B --> I["api"];
     B --> J["core"];
     B --> K["persistence"];
     B --> L["utils"];
     B --> M["web"];
+    B --> N["prompts"];
+    B --> O["tts"];
+    B --> P["common"];
 
-    J --> N["llm"];
-    J --> O["adapters"];
-    J --> P["chunking"];
-    J --> Q["docx"];
-    J --> R["epub"];
-    J --> S["common"];
+    J --> Q["llm"];
+    J --> R["adapters"];
+    J --> S["chunking"];
+    J --> T["docx"];
+    J --> U["epub"];
+    J --> V["fb2"];
+    J --> W["pdf"];
+    J --> X["markdown"];
+    J --> Y["glossary"];
+    J --> Z["style"];
+    J --> AA["refine"];
+    J --> AB["job"];
+    J --> AC["progress"];
+    J --> AD["pricing"];
+    J --> AE["term_fix"];
+    J --> AF["common"];
 
-    N --> T["providers"];
-    T --> T1["ollama"];
-    T --> T2["openai"];
-    T --> T3["gemini"];
-    T --> T4["deepseek"];
-    T --> T5["mistral"];
-    T --> T6["openrouter"];
-    T --> T7["poe"];
-    T --> T8["nim"];
+    Q --> AG["providers"];
+    Q --> AH["thinking"];
+    Q --> AI["utils"];
 
-    N --> U["thinking"];
-    N --> V["utils"];
-
-    click B "./src/CLAUDE.md" "查看 src 模块文档"
     click C "./scripts/CLAUDE.md" "查看 scripts 模块文档"
     click D "./deployment/CLAUDE.md" "查看 deployment 模块文档"
-    click E "./prompts/CLAUDE.md" "查看 prompts 模块文档"
-    click G "./benchmark/README.md" "查看 benchmark 模块文档"
-    click H "./prompt_optimizer/README.md" "查看 prompt_optimizer 模块文档"
-
     click J "./src/core/CLAUDE.md" "查看 core 模块文档"
-    click N "./src/core/llm/" "查看 llm 模块"
-    click O "./src/core/adapters/" "查看 adapters 模块"
+    click Q "./src/core/llm/" "查看 llm 模块"
+    click R "./src/core/adapters/" "查看 adapters 模块"
 ```
 
 ## 模块索引
@@ -156,23 +161,37 @@ graph TD
 | └─ api | REST API和WebSocket | routes.py | ✅ 已完成 |
 | 　  └─ blueprints | API路由蓝图 | config_routes.py | ✅ 已完成 |
 | └─ core | 翻译引擎和LLM集成 | translator.py | ✅ 已完成 |
-| 　  └─ llm | LLM Provider系统 | factory.py | 🆕 新模块 |
-| 　  │  └─ providers | 8个LLM提供商 | - | 🆕 新模块 |
-| 　  │  └─ thinking | 思考行为检测 | detection.py | 🆕 新模块 |
-| 　  │  └─ utils | LLM工具函数 | context_detection.py | 🆕 新模块 |
-| 　  └─ adapters | 文件格式适配器 | format_adapter.py | 🆕 新模块 |
-| 　  └─ chunking | 智能分块系统 | token_chunker.py | 🆕 新模块 |
-| 　  └─ docx | DOCX文档处理 | - | 🆕 新模块 |
-| 　  └─ epub | EPUB文件处理 | epub_fast_processor.py | ✅ 已完成 |
+| 　  └─ llm | LLM Provider系统 | factory.py | ✅ 已完成 |
+| 　  │  └─ providers | 10个LLM提供商 | - | ✅ 已完成 |
+| 　  │  └─ thinking | 思考行为检测 | detection.py | ✅ 已完成 |
+| 　  │  └─ utils | LLM工具函数 | context_detection.py | ✅ 已完成 |
+| 　  └─ adapters | 文件格式适配器 | format_adapter.py | ✅ 已完成 |
+| 　  └─ chunking | 智能分块系统 | token_chunker.py | ✅ 已完成 |
+| 　  └─ docx | DOCX文档处理 | - | ✅ 已完成 |
+| 　  └─ epub | EPUB文件处理 | translator.py | ✅ 已完成 |
+| 　  └─ common | 通用工具 | - | ✅ 已完成 |
+| 　  └─ fb2 | FB2文档处理 | - | ✅ 已完成 |
+| 　  └─ pdf | PDF文档处理 | - | ✅ 已完成 |
+| 　  └─ markdown | Markdown文档处理 | - | ✅ 已完成 |
+| 　  └─ glossary | 术语表系统 | - | ✅ 已完成 |
+| 　  └─ style | 风格提取和应用 | - | ✅ 已完成 |
+| 　  └─ refine | 翻译精修系统 | - | ✅ 已完成 |
+| 　  └─ job | 任务管理 | - | ✅ 已完成 |
+| 　  └─ progress | 进度跟踪 | - | ✅ 已完成 |
+| 　  └─ pricing | 成本估算 | - | ✅ 已完成 |
+| 　  └─ term_fix | 术语修复 | - | ✅ 已完成 |
 | └─ persistence | 数据持久化和检查点 | database.py | ✅ 已完成 |
 | └─ utils | 工具函数和安全 | file_utils.py | ✅ 已完成 |
-| └─ web | Web界面 | templates/index.html | ✅ 已完成 |
+| └─ web | Web界面 | templates/translation_interface.html | ✅ 已完成 |
 | 　  └─ static/js | 前端JavaScript | index.js | ✅ 已完成 |
+| └─ prompts | 提示词系统 | prompts.py | ✅ 已完成 |
+| └─ tts | 文本转语音 | - | ✅ 已完成 |
+| └─ common | 通用工具 | - | ✅ 已完成 |
 | **scripts** | 安装和配置脚本 | setup_config.py | ✅ 已完成 |
 | **deployment** | Docker部署配置 | docker-compose.yml | ✅ 已完成 |
-| **prompts** | AI提示词系统 | prompts.py | ✅ 已完成 |
-| **benchmark** | 性能测试框架 | cli.py | 🆕 新模块 |
-| **prompt_optimizer** | 提示词优化器 | optimize.py | 🆕 新模块 |
+| **benchmark** | 性能测试框架 | cli.py | ✅ 已完成 |
+| **tools** | 开发工具 | - | ✅ 已完成 |
+| 　  └─ prompt_optimizer | 提示词优化器 | optimize.py | ✅ 已完成 |
 
 ## LLM Provider 系统
 
@@ -182,12 +201,16 @@ graph TD
 |--------|--------|----------|------|
 | **Ollama** | `ollama` | qwen3:14b, llama3 | 本地免费，隐私保护 |
 | **OpenAI** | `openai` | gpt-4o, gpt-4o-mini | 官方API，质量稳定 |
-| **Gemini** | `gemini` | gemini-2.0-flash | Google最新模型 |
-| **DeepSeek** | `deepseek` | deepseek-chat | 中文优化，成本低 |
+| **Gemini** | `gemini` | gemini-3.6-flash | Google最新模型 |
+| **DeepSeek** | `deepseek` | deepseek-v4-pro | 中文优化，成本低 |
 | **Mistral** | `mistral` | mistral-large-latest | 欧洲AI，128K上下文 |
-| **OpenRouter** | `openrouter` | 200+ 模型 | 模型市场，统一接口 |
-| **POE** | `poe` | Claude-Sonnet-4 | 多平台聚合 |
-| **NVIDIA NIM** | `nim` | llama-3.1-8b-instruct | NVIDIA云端推理 |
+| **OpenRouter** | `openrouter` | anthropic/claude-4.5-haiku | 200+ 模型市场 |
+| **Poe** | `poe` | claude-sonnet-5.5 | 多平台聚合 |
+| **NVIDIA NIM** | `nim` | meta/llama-3.1-8b-instruct | NVIDIA云端推理 |
+| **LiteLLM** | `litellm` | 100+ 提供商 | 统一网关（CLI；Web UI 暂无入口） |
+| **MLX** | `mlx` | mlx-community/translategemma-12b-it-4bit | Apple Silicon 本地推理 |
+
+> 注：OpenAI 的 `gpt-4o` / `gpt-4o-mini` 仅为示例，并非默认值——未设置模型时 factory 回退到 `DEFAULT_MODEL`（默认 `qwen3:14b`）；provider/factory 路径不存在 `OPENAI_MODEL` 环境变量（仅 `benchmark/` 使用）。
 
 ### 配置示例
 
@@ -197,16 +220,21 @@ LLM_PROVIDER=ollama  # 选择提供商
 DEFAULT_MODEL=qwen3:14b
 
 # OpenAI 配置
-OPENAI_API_KEY=sk-xxx
+OPENAI_API_KEY=YOUR_API_KEY_HERE
 OPENAI_API_ENDPOINT=https://api.openai.com/v1/chat/completions
 
 # DeepSeek 配置
-DEEPSEEK_API_KEY=sk-xxx
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_API_KEY=YOUR_API_KEY_HERE
+DEEPSEEK_MODEL=deepseek-v4-pro
 
 # OpenRouter 配置
-OPENROUTER_API_KEY=sk-or-xxx
+OPENROUTER_API_KEY=YOUR_API_KEY_HERE
 OPENROUTER_MODEL=anthropic/claude-4.5-haiku
+
+# MLX 配置（Apple Silicon）
+MLX_API_KEY=  # 可选，本地服务器无需认证
+MLX_MODEL=mlx-community/translategemma-12b-it-4bit
+MLX_API_ENDPOINT=http://localhost:8080/v1/chat/completions
 ```
 
 ## 新增功能详解
@@ -236,7 +264,9 @@ OUTPUT_FILENAME_PATTERN={originalName} ({targetLang}) ({model})_{date}.{ext}
 ```bash
 # 自动重试配置
 MAX_TRANSLATION_ATTEMPTS=3  # 最大重试次数
-REQUEST_TIMEOUT=900  # 请求超时
+REQUEST_TIMEOUT=300  # 请求超时
+AUTO_PAUSE_ON_RATE_LIMIT=true  # 速率限制时自动暂停
+RATE_LIMIT_AUTO_RESUME_DELAY=60  # 自动恢复延迟
 ```
 
 ### 3. 自适应上下文重试
@@ -247,8 +277,10 @@ REQUEST_TIMEOUT=900  # 请求超时
 # 上下文管理
 OLLAMA_NUM_CTX=4096  # 上下文窗口大小
 AUTO_ADJUST_CONTEXT=true  # 自动调整
-MAX_TOKENS_PER_CHUNK=400  # 每块最大Token数
+MAX_TOKENS_PER_CHUNK=450  # 每块最大Token数
 SOFT_LIMIT_RATIO=0.8  # 软限制比例
+ADAPTIVE_CONTEXT_INITIAL=2048  # 自适应上下文初始值
+ADAPTIVE_CONTEXT_STEP=2048  # 自适应上下文步长
 ```
 
 ### 4. 思考行为检测
@@ -258,6 +290,31 @@ SOFT_LIMIT_RATIO=0.8  # 软限制比例
 - 自动提取 `<thinking>` 标签内容
 - 缓存思考过程用于调试
 - 支持官方 OpenAI Thinking API
+- 支持 OpenRouter/DeepSeek/Poe 的 reasoning 控制
+
+### 5. 并行翻译
+
+支持多worker并行翻译（云提供商）：
+
+```bash
+# 并行翻译配置
+PARALLEL_TRANSLATIONS=1  # 并行worker数量（默认1，串行）
+MAX_PARALLEL_TRANSLATIONS=16  # 并行worker上限
+```
+
+仅 Ollama（`LOCAL_PROVIDERS = {'ollama'}`）始终强制为 1，因为单实例会序列化请求。MLX 虽为本地推理，但不在 `LOCAL_PROVIDERS` 内，并行数不强制为 1。
+
+### 6. 多密钥轮换
+
+支持多API密钥轮换，用于扩展免费配额：
+
+```bash
+# 多密钥配置（逗号分隔）
+GEMINI_API_KEY=YOUR_KEY_1,YOUR_KEY_2,YOUR_KEY_3
+OPENAI_API_KEY=YOUR_KEY_1,YOUR_KEY_2
+```
+
+详细指南：`docs/API_KEY_ROTATION.md`
 
 ## 运行与开发
 
@@ -298,41 +355,55 @@ docker-compose up -d
 
 ### 环境变量配置
 
+完整配置见 `.env.example`。主要配置项：
+
 ```bash
 # === LLM提供商选择 ===
-LLM_PROVIDER=ollama  # ollama|openai|gemini|deepseek|mistral|openrouter|poe|nim
+LLM_PROVIDER=ollama  # ollama|poe|gemini|openai|openrouter|mistral|deepseek|nim|mlx（与 .env.example 一致；litellm 在 SUPPORTED_PROVIDERS 中但该注释未列出）
 
 # === Ollama配置 ===
 OLLAMA_API_ENDPOINT=http://localhost:11434/api/generate
 DEFAULT_MODEL=qwen3:14b
 
 # === OpenAI配置 ===
-OPENAI_API_KEY=sk-xxx
+OPENAI_API_KEY=
 OPENAI_API_ENDPOINT=https://api.openai.com/v1/chat/completions
 
 # === Gemini配置 ===
-GEMINI_API_KEY=xxx
-GEMINI_MODEL=gemini-2.0-flash
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.6-flash
+GEMINI_SAFETY_THRESHOLD=BLOCK_NONE
 
 # === DeepSeek配置 ===
-DEEPSEEK_API_KEY=sk-xxx
-DEEPSEEK_MODEL=deepseek-chat
+DEEPSEEK_API_KEY=
+DEEPSEEK_MODEL=deepseek-v4-pro
+DEEPSEEK_DISABLE_THINKING=true
 
 # === Mistral配置 ===
-MISTRAL_API_KEY=xxx
+MISTRAL_API_KEY=
 MISTRAL_MODEL=mistral-large-latest
 
 # === OpenRouter配置 ===
-OPENROUTER_API_KEY=sk-or-xxx
+OPENROUTER_API_KEY=
 OPENROUTER_MODEL=anthropic/claude-4.5-haiku
+OPENROUTER_DISABLE_THINKING=true
 
-# === POE配置 ===
-POE_API_KEY=xxx
-POE_MODEL=Claude-Sonnet-4
+# === Poe配置 ===
+POE_API_KEY=
+POE_MODEL=claude-sonnet-5.5
+POE_DISABLE_THINKING=true
+POE_DISABLE_WEB_SEARCH=true
 
 # === NVIDIA NIM配置 ===
-NIM_API_KEY=nv-xxx
+NIM_API_KEY=
 NIM_MODEL=meta/llama-3.1-8b-instruct
+
+# === MLX配置（Apple Silicon）===
+MLX_API_KEY=
+MLX_MODEL=mlx-community/translategemma-12b-it-4bit
+MLX_API_ENDPOINT=http://localhost:8080/v1/chat/completions
+# 注意：mlx 不能用 translate.py --provider mlx 显式选择；通过 .env 的
+# LLM_PROVIDER=mlx（不带 --provider）或 Job 配置使用，Web UI 暂无 MLX 入口
 
 # === 服务器配置 ===
 PORT=5000
@@ -340,73 +411,109 @@ HOST=127.0.0.1
 OUTPUT_DIR=translated_files
 
 # === 翻译设置 ===
-MAIN_CHUNK_SIZE=1000
-REQUEST_TIMEOUT=900
-MAX_TOKENS_PER_CHUNK=400
+MAX_TOKENS_PER_CHUNK=450
+SOFT_LIMIT_RATIO=0.8
 OLLAMA_NUM_CTX=4096
 AUTO_ADJUST_CONTEXT=true
 MAX_TRANSLATION_ATTEMPTS=3
+REQUEST_TIMEOUT=300
+
+# === 并行翻译 ===
+PARALLEL_TRANSLATIONS=1
+MAX_PARALLEL_TRANSLATIONS=16
 
 # === 输出文件名 ===
 OUTPUT_FILENAME_PATTERN={originalName} ({targetLang}).{ext}
+
+# === 速率限制处理 ===
+AUTO_PAUSE_ON_RATE_LIMIT=true
+RATE_LIMIT_AUTO_RESUME_DELAY=60
+
+# === 多密钥轮换 ===
+# 所有 *_API_KEY 变量支持逗号分隔的多密钥
+# 详细指南：docs/API_KEY_ROTATION.md
 
 # === TTS配置（可选）===
 TTS_ENABLED=false
 TTS_PROVIDER=edge-tts
 TTS_VOICE=
+
+# === Webhook通知（可选）===
+NOTIFY_WEBHOOK_URL=
+NOTIFY_ON_SUCCESS=true
+NOTIFY_ON_FAILURE=true
 ```
+
+> 注意：上表镜像 `.env.example`，但两处值与 `src/config.py` 的代码默认值不一致——`OPENROUTER_MODEL` 代码默认 `anthropic/claude-sonnet-5.5`（`.env.example` 为 `anthropic/claude-4.5-haiku`），`MAX_TRANSLATION_ATTEMPTS` 代码默认 `'2'`（`.env.example` 为 `3`）。未提供 `.env` 时以代码默认行为为准。
 
 ## 测试策略
 
 ### 测试架构
 ```
 tests/
-├── unit/          # 单元测试
-│   ├── core/      # 核心翻译功能
-│   ├── api/       # API端点
-│   └── utils/     # 工具函数
-├── integration/   # 集成测试
-│   ├── full_workflow.py  # 完整翻译流程
-│   └── api_client.py    # API客户端测试
-├── e2e/          # 端到端测试
-│   └── browser/  # 浏览器自动化测试
-└── performance/  # 性能测试
-    └── load/     # 负载测试
+├── unit/              # 单元测试（含子目录：epub/ glossary/ job/ style/ term_fix/ prompt_eval/）
+├── integration/       # 集成测试（默认排除，需 -m integration）
+│   ├── test_real_llm_translation.py  # 真实 LLM 集成测试
+│   ├── test_style_preset_end_to_end.py
+│   ├── test_boundary_fallback_integration.py
+│   └── test_epub_fallback_simple_format.md
+├── e2e/              # 端到端测试（真实服务器 + LLM + Chromium/Playwright）
+├── characterization/ # 特征测试（定义当前行为，golden 基准 + fake_llm 驱动）
+├── standalone/        # 独立手动测试脚本（manual_*.py / repro_*.py，手动执行）
+├── test_adapters/     # 格式适配器测试（PGN/SRT）
+├── test_docx/         # DOCX 处理测试
+├── test_pdf/          # PDF 处理测试
+├── test_common/       # 通用工具测试（当前仅含 __init__.py，暂无测试用例）
+├── fixtures/          # 测试数据
+│   ├── books/         # 测试书籍数据
+│   ├── cjk_epub/      # CJK EPUB 测试
+│   ├── fb2/           # FB2 测试
+│   └── markdown/      # Markdown 测试
+└── prompt_eval/       # 提示词评估系统（arms.py/judge.py/runner.py + corpus/ 语料）
 ```
+
+pytest 通过 `pytest.ini` 的 `addopts` 默认排除 integration 和 e2e 标记（`-m "not integration and not e2e"`）。
 
 ### 测试命令
 ```bash
-# 运行所有测试
+# 运行所有测试（默认排除 integration 和 e2e）
 python -m pytest tests/
 
 # 单元测试
 python -m pytest tests/unit/
 
-# 集成测试
-python -m pytest tests/integration/
+# 集成测试（需要 .env 中的真实 LLM 配置；必须带 -m integration，否则会被 pytest.ini 的 addopts 排除）
+python -m pytest tests/integration/ -m integration
 
-# 性能测试
-python -m pytest tests/performance/
-
-# 生成覆盖率报告
-python -m pytest --cov=src tests/
+# 端到端测试（需要真实服务器、LLM key 和浏览器）
+python -m pytest tests/e2e/ -m e2e
 ```
 
 ### Benchmark 测试
 ```bash
-# 运行性能基准测试
-cd benchmark
-python cli.py --config config.yaml
+# 运行性能基准测试（Ollama 本地模型）
+python -m benchmark.cli run -m qwen3:14b -l fr de
 
-# 查看测试结果
-python cli.py --results
+# 运行性能基准测试（OpenRouter 云模型）
+python -m benchmark.cli run --provider openrouter --openrouter-key YOUR_KEY
+
+# 查看基准测试结果
+python -m benchmark.cli list
+
+# 生成基准测试 wiki 页面
+python -m benchmark.cli wiki
 ```
 
 ## 编码规范
 
+### 工具链
+- **ruff**（lint）：保守规则集，只检查语法错误、未定义名称、未使用的导入/变量，不做风格/格式化检查
+- **isort**：`--profile black` 风格导入排序
+- **pre-commit**：语法检查（check-ast）、YAML 语法检查、行尾/尾随空格清理
+- **pytest**：`tests/unit` 单元测试（pre-commit 阶段运行）
+
 ### Python代码风格
 - 使用4个空格缩进
-- 行长度限制88字符
 - 遵循PEP 8规范
 - 使用类型提示（Type Hints）
 - 函数和类需要文档字符串
@@ -446,41 +553,95 @@ chore: 构建或工具
 # 1. 在 src/core/llm/providers/ 目录创建新文件
 # 例如: myprovider.py
 
-from src.core.llm.base import BaseLLMProvider
+from typing import Optional, Union, List
 
-class MyProvider(BaseLLMProvider):
-    def __init__(self, api_key: str, model: str, **kwargs):
-        super().__init__(api_key, model, **kwargs)
-        # 初始化逻辑
+from src.core.llm.base import LLMProvider, LLMRequest, LLMResponse
 
-    async def translate(self, text: str, **kwargs) -> str:
-        # 实现翻译逻辑
+class MyProvider(LLMProvider):
+    """Provider 实现：只需实现 _send，基类拥有共享请求循环
+    （重试/限流/上下文溢出处理；通用上下文窗口自适应不在基类职责内）。"""
+
+    DISPLAY_NAME = "MyProvider"
+
+    def __init__(self, api_key: Union[str, List[str]], model: str = "",
+                 *, retry_policy=None, temperature: Optional[float] = None,
+                 log_callback=None):
+        # 接收 factory 传入的 kwargs，并转交给基类（参考 providers/gemini.py）
+        super().__init__(model, api_keys=api_key, provider_name="myprovider",
+                         retry_policy=retry_policy, temperature=temperature,
+                         log_callback=log_callback)
+
+    async def _send(self, request: LLMRequest) -> LLMResponse:
+        # 执行一次请求并返回解析后的响应
+        # 失败时抛出 ProviderError（或让 httpx 错误直接抛出）
         pass
 
-# 2. 在 src/core/llm/factory.py 中注册
-PROVIDER_REGISTRY['myprovider'] = MyProvider
-
-# 3. 在 .env.example 中添加配置说明
-# 4. 更新文档
+# 2. 在 src/core/llm/factory.py 中导入新 provider 并在 create_llm_provider
+#    中添加分支（部分 provider 在分支内懒导入，如 mlx）
+# 3. 在 src/core/llm/provider_config.py 的 SUPPORTED_PROVIDERS 中添加 provider 类型
+# 4. 需要 API 密钥的 provider：在 src/core/llm/credentials.py 的
+#    PROVIDER_KEY_SETTINGS 中登记 provider -> 密钥变量；仅当无条件需要
+#    密钥时再加入 KEY_REQUIRED_PROVIDERS（openai/mlx 在前者中但不在后者中）
+# 5. 如需公开导入，在 src/core/llm/__init__.py 导出并加入 __all__
+#    （并非所有 provider 都导出，如 nim/mlx）
+# 6. 在 .env.example 中添加配置说明
+# 7. 更新文档
 ```
 
 ### 添加新的文件格式支持
 
 ```python
 # 1. 在 src/core/adapters/ 创建新适配器
-# 例如: pdf_adapter.py
+# 例如: myformat_adapter.py
 
-class PDFAdapter:
-    def extract_text(self, file_path: str) -> List[str]:
-        # 提取文本
+from typing import Any, Dict, List
+
+from src.core.adapters.format_adapter import FormatAdapter
+from src.core.adapters.translation_unit import TranslationUnit
+
+class MyFormatAdapter(FormatAdapter):
+    """FormatAdapter 抽象接口：准备文件、拆分/保存翻译单元、重建输出、断点续译。
+    方法签名须与 format_adapter.py 完全一致，否则恢复/保存语义会出错。"""
+
+    def __init__(self, input_file_path: str, output_file_path: str,
+                 config: Dict[str, Any]):
+        super().__init__(input_file_path, output_file_path, config)
+
+    async def prepare_for_translation(self) -> bool:
+        # 准备工作（读取、解析等）
         pass
 
-    def rebuild_file(self, translated_chunks: List[str], output_path: str):
-        # 重建文件
+    def get_translation_units(self) -> List[TranslationUnit]:
+        # 返回有序翻译单元列表
         pass
 
-# 2. 在 src/core/adapters/__init__.py 中注册
-# 3. 在 API 路由中添加支持
+    async def save_unit_translation(self, unit_id: str,
+                                    translated_content: str) -> bool:
+        # 保存单个翻译单元；成功返回 True，失败返回 False
+        pass
+
+    async def reconstruct_output(self, bilingual: bool = False) -> bytes:
+        # 重建最终输出文件
+        pass
+
+    async def resume_from_checkpoint(self, checkpoint_data: Dict[str, Any]) -> int:
+        # 从检查点恢复；返回第一个待翻译单元的索引（续译位置）
+        pass
+
+    async def cleanup(self):
+        # 清理临时资源
+        pass
+
+    @property
+    def format_name(self) -> str:
+        # 返回格式标识（如 "myformat"）；必须是 @property
+        pass
+
+# 2. 仅当格式走通用适配器路径时，在 src/core/adapters/translate_file.py
+#    的 adapter_map 中注册（当前仅 txt/srt/pgn/md 走此路径；
+#    epub/docx/fb2/pdf 各有专用翻译器，不经过 adapter_map）
+# 3. 在 FILE_TYPE_BY_EXTENSION 中添加扩展名映射
+# 4. 在 .env.example / 文档中添加说明
 ```
 
 ### 调试技巧
@@ -492,45 +653,19 @@ class PDFAdapter:
 
 ## 项目统计
 
-- **总文件数**: 174个 Python 文件
-- **代码行数**: ~30,000+ 行
-- **支持格式**: 4种（EPUB, SRT, TXT, DOCX）
-- **LLM提供商**: 8个
+- **总文件数**: 251个 Python 文件（src目录）
+- **代码行数**: ~65,000 行
+- **支持格式**: 8种（EPUB, SRT, DOCX, PDF, TXT, Markdown, PGN, FB2）
+- **LLM提供商**: 10个
 - **测试覆盖率**: 待更新
-
-## 下一步计划
-
-### 功能增强
-- [ ] 支持更多文档格式（PDF, DOCX 已部分实现）
-- [ ] 添加翻译质量评估
-- [ ] 实现批量文件处理队列
-- [ ] 添加翻译记忆库功能
-
-### 性能优化
-- [ ] 实现翻译缓存机制
-- [ ] 优化大文件处理性能
-- [ ] 添加并发翻译支持
-- [ ] 实现增量翻译更新
-
-### 用户体验
-- [ ] 添加翻译进度可视化
-- [ ] 实现拖拽文件上传
-- [ ] 添加翻译历史记录
-- [ ] 支持翻译结果编辑
-
-### 部署和运维
-- [ ] 添加Kubernetes部署支持
-- [ ] 实现健康检查和监控
-- [ ] 添加日志聚合和分析
-- [ ] 实现自动扩缩容
 
 ## 参考资源
 
 ### 官方文档
 - [项目 README](README.md)
-- [Docker 部署指南](DOCKER.md)
-- [Benchmark 文档](benchmark/README.md)
-- [提示词优化器文档](prompt_optimizer/README.md)
+- [Docker 部署指南](docs/DOCKER.md)
+- [Benchmark 文档](docs/BENCHMARK.md)
+- [提示词优化器文档](tools/prompt_optimizer/README.md)
 
 ### API 文档
 - [OpenAI API](https://platform.openai.com/docs)
@@ -538,11 +673,11 @@ class PDFAdapter:
 - [DeepSeek API](https://platform.deepseek.com/docs)
 - [Mistral API](https://docs.mistral.ai/)
 - [OpenRouter API](https://openrouter.ai/docs)
-- [POE API](https://poe.com/api_key)
+- [Poe API](https://poe.com/api_key)
 - [NVIDIA NIM](https://build.nvidia.com/)
 
 ---
 
-**文档维护**: 本文档由AI自动生成和维护，每次代码变更后请运行初始化脚本更新。
-**最后更新**: 2026-04-13
-**版本**: 3.0
+**文档维护**: 本文档由AI生成和维护；`scripts/` 中没有自动更新本文件的初始化脚本，每次代码变更后请按架构、配置与测试策略同步更新。
+**最后更新**: 2026-12-22
+**版本**: 4.0

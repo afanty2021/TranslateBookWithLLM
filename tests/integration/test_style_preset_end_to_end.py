@@ -36,6 +36,10 @@ from src.core.job.prepare import resolve_custom_instructions
 from src.core.style.assembler import assemble_instructions
 from src.utils.custom_instructions import load_custom_instructions
 
+# Mark all tests in this module as integration tests (excluded by default
+# via pytest.ini addopts; run with `pytest -m integration`).
+pytestmark = pytest.mark.integration
+
 # Long enough that a single-file sample still clears the extractor's
 # MIN_SAMPLE_SIZE (1200 chars).
 SAMPLE_TEXT = (
