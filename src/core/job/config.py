@@ -723,9 +723,11 @@ class JobConfig:
         needs_llm = not (operation == OP_TERM_FIX and term_fix['mode'] == 'literal')
         # An explicit --api_endpoint always wins; otherwise openai/nim use their
         # own endpoint (from .env, like the web UI) and the rest the Ollama one.
+        # mlx is a fork provider with its own .env endpoint: falling back to the
+        # legacy Ollama URL here would silently send every request to :11434.
         endpoint = (getattr(args, 'api_endpoint', None)
                     or getattr(args, f'{provider_name}_api_endpoint', None)
-                    or cfg.API_ENDPOINT)
+                    or (cfg.MLX_API_ENDPOINT if provider_name == 'mlx' else cfg.API_ENDPOINT))
         api_key = getattr(args, f'{provider_name}_api_key', None) if provider_name in KEY_PROVIDERS else None
         if needs_llm:
             if provider_name in KEY_PROVIDERS and key_required(provider_name, endpoint) \

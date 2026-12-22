@@ -52,7 +52,7 @@ class MLXProvider(LLMProvider):
         self.api_endpoint = self._normalize_endpoint(api_endpoint)
         self.context_window = context_window
         self._is_translategemma = "translategemma" in model.lower()
-        self._is_qwen_thinking = any(k in model.lower() for k in ["qwen3", "qwen3.6", "qwq"])
+        self._is_qwen_thinking = any(k in model.lower() for k in ["qwen3", "qwen3.6", "qwen4", "qwq"])
         # MLX provider 使用自己的客户端，避免连接重用问题
         self._mlx_client = None
 
