@@ -3,7 +3,11 @@
 A chunk goes down three phases until one produces text:
 
 1. Phase 1 - normal translation, up to ``max_retries`` attempts; a reply must
-   keep every placeholder and actually carry the text.
+   keep every placeholder and actually carry the text. With the quality gate
+   on (``EPUB_QUALITY_VALIDATION_ENABLED``), a structurally valid reply is
+   also checked for empty / far-too-short / source-identical / wrong-language
+   output; a failed check costs one retry attempt and the least-bad valid
+   reply is kept.
 2. Phase 2 - token alignment: translate the text without placeholders, then
    reinsert them proportionally (``EPUB_TOKEN_ALIGNMENT_ENABLED``).
 3. Phase 3 - keep the source text.
@@ -98,6 +102,32 @@ def validate_placeholders(translated_text: str, local_tag_map: Dict[str, str]) -
     return is_valid
 
 
+def _quality_validator(settings: ChunkLoopSettings):
+    """The Phase 1 quality gate (fork feature, ``EPUB_QUALITY_VALIDATION_ENABLED``).
+
+    Returns None when the gate is off. The validator is cheap to build, so one
+    instance per chunk keeps the languages live per job.
+    """
+    from src.config import EPUB_QUALITY_VALIDATION_ENABLED
+    if not EPUB_QUALITY_VALIDATION_ENABLED:
+        return None
+    from .translation_quality_validator import TranslationQualityValidator
+    return TranslationQualityValidator(
+        source_language=settings.source_language,
+        target_language=settings.target_language,
+    )
+
+
+def _quality_problem(validator, chunk_text: str, translated: str):
+    """Run the quality gate on placeholder-free text; None when it passes."""
+    fmt = PlaceholderFormat.from_config()
+    is_valid, issues = validator.validate_translation(
+        fmt.remove_all(chunk_text),
+        fmt.remove_all(translated),
+    )
+    return None if is_valid else issues
+
+
 async def _request(text: str, settings: ChunkLoopSettings, *, has_placeholders: bool,
                    placeholder_format: Optional[Tuple[str, str]]) -> Optional[str]:
     """One translation request for a chunk (no cross-chunk context)."""
@@ -145,10 +175,16 @@ async def _phase1_translate(chunk_text: str, local_tag_map: Dict[str, str],
     Returns ``(reply, residue_kept)``: the validated reply (or None), and
     whether that reply still holds source-language text (issue #270). A
     residue reply is counted as a fallback, not as a success.
+
+    With the quality gate on, a structurally valid reply that fails the
+    quality check costs one retry attempt and the least-bad valid reply is
+    kept when every attempt fails the gate.
     """
     log_callback = settings.log_callback
     max_retries = settings.max_retries
     has_placeholders = len(local_tag_map) > 0
+    quality_validator = _quality_validator(settings)
+    best_quality_candidate: Optional[Tuple[str, int]] = None
 
     for attempt in range(max_retries):
         # Only retry attempts are logged (not the first attempt).
@@ -187,12 +223,46 @@ async def _phase1_translate(chunk_text: str, local_tag_map: Dict[str, str],
             stats.fallback_used += 1
             return translated, True
 
+        # The quality gate (fork feature): the reply kept every placeholder
+        # and its text, but may still read as a mistranslation (echoed
+        # source, no target language, far too short). A failed check costs
+        # one retry attempt; the least-bad candidate is kept below.
+        quality_issues = (_quality_problem(quality_validator, chunk_text, translated)
+                          if quality_validator is not None else None)
+        if quality_issues:
+            stats.quality_issues += 1
+            if log_callback:
+                issue_summary = ", ".join(
+                    f"{issue.issue_type}({issue.severity})" for issue in quality_issues)
+                log_callback("quality_warning",
+                             f"⚠️ Chunk translation quality issues: {issue_summary}")
+            if best_quality_candidate is None:
+                best_quality_candidate = (translated, attempt)
+            continue
+
         if attempt == 0:
             stats.successful_first_try += 1
         else:
             stats.successful_after_retry += 1
             if log_callback:
                 log_callback("retry_success", f"✓ Translation succeeded after {attempt + 1} attempt(s)")
+        return translated, False
+
+    if best_quality_candidate is not None:
+        # Every attempt passed the placeholder/survival checks but failed the
+        # quality gate. Keep the least-bad reply: a real translation that
+        # tripped a heuristic beats the source text (Phase 3) and beats
+        # Phase 2's proportional reinsertion.
+        translated, attempt = best_quality_candidate
+        if attempt == 0:
+            stats.successful_first_try += 1
+        else:
+            stats.successful_after_retry += 1
+            if log_callback:
+                log_callback("retry_success", f"✓ Translation succeeded after {attempt + 1} attempt(s)")
+        if log_callback:
+            log_callback("quality_kept_best",
+                         "⚠️ Kept the best reply after quality retries (every attempt failed the quality check)")
         return translated, False
     return None, False
 

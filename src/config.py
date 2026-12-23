@@ -646,6 +646,11 @@ PLACEHOLDER_PATTERN = r'\[id(\d+)\]'
 EPUB_TOKEN_ALIGNMENT_ENABLED = os.getenv('EPUB_TOKEN_ALIGNMENT_ENABLED', 'true').lower() == 'true'
 """Enable token alignment fallback for EPUB translation (Phase 2)"""
 
+EPUB_QUALITY_VALIDATION_ENABLED = os.getenv('EPUB_QUALITY_VALIDATION_ENABLED', 'true').lower() == 'true'
+"""Phase 1 quality gate (fork): a structurally valid reply is also checked for
+empty / far-too-short / source-identical / wrong-language output. A failed
+check costs one retry attempt; the least-bad valid reply is always kept."""
+
 SOURCE_RESIDUE_CHECK_ENABLED = os.getenv('SOURCE_RESIDUE_CHECK_ENABLED', 'true').lower() == 'true'
 """Check every translated chunk for text left in the source language (issue #270).
 

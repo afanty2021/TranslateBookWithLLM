@@ -92,6 +92,7 @@ class TranslationMetrics:
     # === Retry & Error Tracking ===
     retry_attempts: int = 0  # Total number of retry attempts made
     placeholder_errors: int = 0  # Total placeholder validation errors encountered
+    quality_issues: int = 0  # Valid replies that failed the quality gate (EPUB_QUALITY_VALIDATION_ENABLED)
     quality_warning_fired: bool = False  # One-shot flag for the high-failure-rate warning
     fallback_warning_fired: bool = False  # Set once the first-fallback recommendation has been emitted
     # Last counts reported by check_fallback_warning, so we re-fire when totals grow
@@ -400,6 +401,7 @@ class TranslationMetrics:
             "failed_chunks": self.failed_chunks,
             "retry_attempts": self.retry_attempts,
             "placeholder_errors": self.placeholder_errors,
+            "quality_issues": self.quality_issues,
             "quality_warning_fired": self.quality_warning_fired,
             "fallback_warning_fired": self.fallback_warning_fired,
             "token_alignment_used": self.token_alignment_used,
@@ -456,6 +458,7 @@ class TranslationMetrics:
         # Retry & error tracking
         metrics.retry_attempts = data.get("retry_attempts", 0)
         metrics.placeholder_errors = data.get("placeholder_errors", 0)
+        metrics.quality_issues = data.get("quality_issues", 0)
         metrics.quality_warning_fired = data.get("quality_warning_fired", False)
         metrics.fallback_warning_fired = data.get("fallback_warning_fired", False)
 
@@ -646,6 +649,7 @@ class TranslationMetrics:
         self.failed_chunks += other.failed_chunks
         self.retry_attempts += other.retry_attempts
         self.placeholder_errors += other.placeholder_errors
+        self.quality_issues += other.quality_issues
         # If either side already warned the user, don't re-warn after merging.
         self.quality_warning_fired = self.quality_warning_fired or other.quality_warning_fired
         self.fallback_warning_fired = self.fallback_warning_fired or other.fallback_warning_fired
