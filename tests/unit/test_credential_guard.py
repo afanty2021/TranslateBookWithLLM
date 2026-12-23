@@ -75,6 +75,40 @@ def test_endpoint_field_is_inert_for_cloud_providers(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The fork's mlx provider reads the request endpoint like ollama/openai/nim,
+# so it gets the same two rules (validation + override-needs-own-key).
+# ---------------------------------------------------------------------------
+
+MLX_DEFAULT = 'http://localhost:8080/v1/chat/completions'
+MLX_LAN = 'http://192.168.1.20:8080/v1/chat/completions'
+
+
+def test_mlx_default_endpoint_gets_the_stored_key(monkeypatch):
+    monkeypatch.setattr(_config, 'MLX_API_ENDPOINT', MLX_DEFAULT)
+    monkeypatch.setenv('MLX_API_KEY', STORED_KEY)
+    assert guard.guard_request_credentials('mlx', MLX_DEFAULT, '__USE_ENV__') == (STORED_KEY, None)
+
+
+def test_mlx_override_without_own_key_is_rejected(monkeypatch):
+    monkeypatch.setattr(_config, 'MLX_API_ENDPOINT', MLX_DEFAULT)
+    monkeypatch.setenv('MLX_API_KEY', STORED_KEY)
+    key, rejection = guard.guard_request_credentials('mlx', MLX_LAN, '__USE_ENV__')
+    assert key == '' and 'own API key' in rejection.error
+
+
+def test_mlx_override_with_own_key_keeps_it(monkeypatch):
+    monkeypatch.setattr(_config, 'MLX_API_ENDPOINT', MLX_DEFAULT)
+    monkeypatch.delenv('MLX_API_KEY', raising=False)
+    assert guard.guard_request_credentials('mlx', MLX_LAN, PLACEHOLDER_KEY) == (PLACEHOLDER_KEY, None)
+
+
+def test_mlx_disallowed_endpoint_is_rejected(monkeypatch):
+    monkeypatch.setattr(_config, 'MLX_API_ENDPOINT', MLX_DEFAULT)
+    key, rejection = guard.guard_request_credentials('mlx', EVIL, PLACEHOLDER_KEY)
+    assert key == '' and rejection.error == 'Endpoint not allowed'
+
+
+# ---------------------------------------------------------------------------
 # Sample routes
 # ---------------------------------------------------------------------------
 

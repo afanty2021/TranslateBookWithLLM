@@ -93,6 +93,19 @@ def test_openai_error_body_is_not_reflected(client, internal):
     assert internal.paths == ['/v1/models']
 
 
+def test_mlx_probe_ignores_the_request_endpoint(client, internal):
+    # The /api/models route has no mlx branch: a request-chosen mlx endpoint
+    # must be ignored entirely (the request falls through to the local
+    # Ollama probe), never fetched and never reflected.
+    response = client.post('/api/models', json={
+        'provider': 'mlx',
+        'api_endpoint': f"{_base(internal)}/plaintext",
+    })
+
+    assert SECRET not in json.dumps(response.get_json())
+    assert internal.paths == []
+
+
 def test_openai_error_body_goes_to_server_log(client, internal, caplog):
     with caplog.at_level('WARNING', logger='config_routes'):
         client.post('/api/models', json={

@@ -32,8 +32,9 @@ from src.api.api_keys import USE_ENV_SENTINEL, provider_env_var, resolve_api_key
 from src.api.services.endpoint_validator import EndpointValidator
 
 # Providers whose client reads the request endpoint. Source:
-# src/core/llm/factory.py (ollama, openai and nim use kwargs['api_endpoint']).
-ENDPOINT_CONSUMING_PROVIDERS = ('ollama', 'openai', 'nim')
+# src/core/llm/factory.py (ollama, openai, nim and the fork-only mlx use
+# kwargs['api_endpoint'] / cfg.endpoint).
+ENDPOINT_CONSUMING_PROVIDERS = ('ollama', 'openai', 'nim', 'mlx')
 
 # What the guard does with an override that brings no key of its own while a
 # stored key exists.
@@ -72,6 +73,8 @@ def server_default_endpoint(provider: Optional[str]) -> str:
         return _config.OPENAI_API_ENDPOINT or ''
     if provider == 'nim':
         return _config.NIM_API_ENDPOINT or ''
+    if provider == 'mlx':
+        return _config.MLX_API_ENDPOINT or ''
     return ''
 
 

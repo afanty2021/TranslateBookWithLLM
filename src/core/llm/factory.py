@@ -221,11 +221,13 @@ def create_llm_provider(
     if cfg.provider == "mlx":
         # MLX (Apple Silicon) - fork provider for TranslateGemma format models.
         # Served by a local mlx-server; the API key is optional for local use.
+        # The key is passed through as-is (nim style): '' stays an explicitly
+        # empty key, None falls back to MLX_API_KEY via credentials.env_key.
         from .providers.mlx import MLXProvider
         return MLXProvider(
             api_endpoint=cfg.endpoint or _config.MLX_API_ENDPOINT,
             model=cfg.model or _config.MLX_MODEL,
-            api_key=cfg.api_key or _config.MLX_API_KEY,
+            api_key=cfg.api_key,
             context_window=cfg.context_window or _config.OLLAMA_NUM_CTX,
             log_callback=cfg.log_callback,
             **common,
