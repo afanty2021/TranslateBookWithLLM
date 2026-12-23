@@ -29,7 +29,11 @@ async def main() -> int:
         provider=os.getenv("LLM_PROVIDER", "mlx"),
         model=None,          # must fall back to MLX_MODEL from .env
         endpoint=None,       # must fall back to MLX_API_ENDPOINT from .env
-        api_key=None,        # must fall back to MLX_API_KEY from .env
+        # ProviderConfig does not re-fill None from the environment (the
+        # factory passes api_key through as-is), so the .env key is handed
+        # over explicitly -- the same resolution the CLI's --mlx_api_key
+        # default performs.
+        api_key=cfg.MLX_API_KEY or None,
         context_window=cfg.OLLAMA_NUM_CTX,
     ))
     print("built provider :", type(provider).__name__, "| model:", provider.model,

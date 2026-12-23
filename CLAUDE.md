@@ -402,8 +402,8 @@ NIM_MODEL=meta/llama-3.1-8b-instruct
 MLX_API_KEY=
 MLX_MODEL=mlx-community/translategemma-12b-it-4bit
 MLX_API_ENDPOINT=http://localhost:8080/v1/chat/completions
-# 注意：mlx 不能用 translate.py --provider mlx 显式选择；通过 .env 的
-# LLM_PROVIDER=mlx（不带 --provider）或 Job 配置使用，Web UI 暂无 MLX 入口
+# translate.py 支持 --provider mlx（--mlx_api_key / --mlx_api_endpoint
+# 默认取上述 .env 值）；Web UI 暂无 MLX 入口
 
 # === 服务器配置 ===
 PORT=5000

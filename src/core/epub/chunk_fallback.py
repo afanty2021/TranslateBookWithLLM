@@ -184,7 +184,8 @@ async def _phase1_translate(chunk_text: str, local_tag_map: Dict[str, str],
     max_retries = settings.max_retries
     has_placeholders = len(local_tag_map) > 0
     quality_validator = _quality_validator(settings)
-    best_quality_candidate: Optional[Tuple[str, int]] = None
+    # (reply, attempt, issue count): the least-bad failing reply so far.
+    best_quality_candidate: Optional[Tuple[str, int, int]] = None
 
     for attempt in range(max_retries):
         # Only retry attempts are logged (not the first attempt).
@@ -231,13 +232,17 @@ async def _phase1_translate(chunk_text: str, local_tag_map: Dict[str, str],
                           if quality_validator is not None else None)
         if quality_issues:
             stats.quality_issues += 1
+            stats.retry_attempts += 1
             if log_callback:
                 issue_summary = ", ".join(
                     f"{issue.issue_type}({issue.severity})" for issue in quality_issues)
                 log_callback("quality_warning",
                              f"⚠️ Chunk translation quality issues: {issue_summary}")
-            if best_quality_candidate is None:
-                best_quality_candidate = (translated, attempt)
+            # Keep the least-bad failing reply: fewest quality issues wins,
+            # ties keep the earlier reply.
+            if (best_quality_candidate is None
+                    or len(quality_issues) < best_quality_candidate[2]):
+                best_quality_candidate = (translated, attempt, len(quality_issues))
             continue
 
         if attempt == 0:
@@ -253,7 +258,7 @@ async def _phase1_translate(chunk_text: str, local_tag_map: Dict[str, str],
         # quality gate. Keep the least-bad reply: a real translation that
         # tripped a heuristic beats the source text (Phase 3) and beats
         # Phase 2's proportional reinsertion.
-        translated, attempt = best_quality_candidate
+        translated, attempt, _issue_count = best_quality_candidate
         if attempt == 0:
             stats.successful_first_try += 1
         else:

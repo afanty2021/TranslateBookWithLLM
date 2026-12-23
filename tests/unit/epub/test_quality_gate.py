@@ -83,6 +83,7 @@ async def test_every_attempt_failing_keeps_the_least_bad_reply(gate_on, monkeypa
     assert result == EN_WRONG_LANG
     assert len(calls) == 2
     assert stats.quality_issues == 2
+    assert stats.retry_attempts == 2
     assert stats.successful_first_try == 1
     assert stats.chunk_outcomes == {0: CHUNK_TRANSLATED}
 

@@ -58,6 +58,26 @@ def test_ollama_falls_back_to_the_configured_endpoint():
     assert _job().endpoint == cfg.API_ENDPOINT
 
 
+def test_mlx_uses_its_own_endpoint_without_api_endpoint():
+    job = _job("--mlx_api_endpoint", LOCAL, provider="mlx")
+    assert job.endpoint == LOCAL
+
+
+def test_mlx_default_endpoint_comes_from_env_config():
+    args = translate.build_parser().parse_args(["-i", "book.txt", "--provider", "mlx"])
+    assert args.mlx_api_endpoint == cfg.MLX_API_ENDPOINT
+
+
+def test_mlx_api_key_reaches_the_provider_config():
+    job = _job("--mlx_api_key", FAKE_KEY, provider="mlx")
+    assert job.provider.api_key == FAKE_KEY
+
+
+def test_mlx_api_key_defaults_to_env_config():
+    args = translate.build_parser().parse_args(["-i", "book.txt", "--provider", "mlx"])
+    assert args.mlx_api_key == cfg.MLX_API_KEY
+
+
 @pytest.mark.parametrize("flag", ["--mistral_api_endpoint", "--deepseek_api_endpoint",
                                   "--poe_api_endpoint", "--openrouter_api_endpoint"])
 def test_no_endpoint_flag_for_providers_with_a_fixed_endpoint(flag):
