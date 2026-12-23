@@ -5,11 +5,9 @@
 用法：
     python3 merge_chapters_to_epub.py
 """
-import sys
 import os
 import zipfile
 import json
-from pathlib import Path
 
 
 def merge_chapters_to_epub(

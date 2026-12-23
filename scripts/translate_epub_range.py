@@ -7,7 +7,6 @@ import os
 import asyncio
 import zipfile
 import re
-from pathlib import Path
 from typing import Optional
 
 # 添加项目根目录到路径

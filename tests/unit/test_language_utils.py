@@ -40,7 +40,6 @@ class TestLanguageUtils:
         """Verify mlx providers import the shared utility, not local dicts."""
         for filepath in [
             'src/core/llm/providers/mlx.py',
-            'src/core/llm/providers/mlx_direct.py',
         ]:
             with open(filepath, 'r') as f:
                 content = f.read()

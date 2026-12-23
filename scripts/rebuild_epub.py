@@ -3,7 +3,6 @@
 重新组装翻译后的EPUB文件
 """
 import os
-import shutil
 import zipfile
 from pathlib import Path
 

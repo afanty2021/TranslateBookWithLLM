@@ -1,6 +1,5 @@
 """EPUB 翻译公共辅助方法，供根级翻译脚本共享使用"""
 import re
-import asyncio
 from typing import Optional, List, Tuple, Callable
 
 

@@ -12,10 +12,6 @@ import sys
 import os
 import asyncio
 import zipfile
-import re
-from pathlib import Path
-from typing import Optional
-from datetime import datetime
 
 # 添加项目根目录到路径
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))

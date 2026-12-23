@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Test rapide du serveur OpenAI compatible"""
 import requests
-import json
 
 # Configuration
 ENDPOINT = "http://ai_server.mds.com/v1/chat/completions"

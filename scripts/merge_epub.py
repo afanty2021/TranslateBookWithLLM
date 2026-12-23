@@ -5,11 +5,9 @@ EPUB 合并工具 - 将多个独立翻译的 EPUB 部分合并为一个完整的
 用法：
     python3 merge_epub.py --input translated_files/v6_part*.epub --output translated_files/v6_complete.epub
 """
-import sys
 import os
 import zipfile
 import argparse
-from pathlib import Path
 
 
 class EPUBMerger:

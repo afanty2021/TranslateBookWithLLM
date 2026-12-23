@@ -20,11 +20,7 @@ import sys
 import os
 import asyncio
 import zipfile
-import re
 import json
-import fcntl
-from pathlib import Path
-from typing import Optional, Set
 from datetime import datetime
 
 # 添加项目根目录到路径
